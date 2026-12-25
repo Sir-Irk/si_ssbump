@@ -10,7 +10,7 @@ Here is a CLI tool using this library to bake SSBUMP maps [ssbump_cli](https://g
 
 Features:
  - Heights from an 8 bit image, or float heights for 16 bit and float height maps
- - Ambient occlusion in the alpha channel
+ - Ambient occlusion in the alpha channel, with its own strength, radius and quality
  - Wrap-around edges for textures that tile
  - No random rays, so no noise
  - A mode that matches the shadows of Valve's `height2ssbump`
@@ -78,6 +78,22 @@ Without shadows this is the same as `dot(normal, lightDirection)`. Do not turn t
 The shadows are soft and approximate, because only three directions are stored. Low areas also get darker when the light comes straight at them, where a real shadow would not reach.
 
 `examples/example.c` bakes a wall of rocks and lights it with OpenGL, with a flashlight and with baked lightmaps. It only needs [GLFW](https://www.glfw.org). [examples/ssbump.frag](examples/ssbump.frag) has all of the lighting, with comments.
+
+### Ambient occlusion
+
+Set `occlusionInAlpha` to write ambient occlusion to alpha. By default it searches the same area as the shadows. These options change it without changing the shadows in red, green and blue:
+
+```C
+options.occlusionInAlpha = 1;
+options.occlusionStrength = 1.5f;  // 0 is none, 1 is the real amount, and above 1 is darker
+options.occlusionRadius = 32;      // Fades out over this many pixels
+options.occlusionDirections = 32;  // Directions to search around each pixel
+options.occlusionSamples = 24;     // Heights to check along each direction
+```
+
+This library does not cast rays, so there is no ray count. `occlusionDirections` and `occlusionSamples` take its place, and higher values are more accurate but slower.
+
+The shadows have their own versions of these options: `shadow`, `maxDistance`, `directions` and `samples`.
 
 ### Matching Valve's height2ssbump
 
