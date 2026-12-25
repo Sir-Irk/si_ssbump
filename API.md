@@ -57,13 +57,48 @@ The shadows in red, green and blue already block some of the same light as ambie
 
 `sisb_height_map_buffer` also converts an 8 bit ambient occlusion map to floats. Use `sisb_height_red`, which works for grey images and for packed textures with ambient occlusion in red.
 
+## Baking on the GPU
+
+These are in `si_ssbump_gpu.h`, which includes `si_ssbump.h` and needs it in the same folder.
+
+```C
+// "loader" returns the address of an OpenGL function, like glfwGetProcAddress or SDL_GL_GetProcAddress.
+// Returns NULL on failure and sets "error" to the reason. "error" can be NULL.
+sisb_gpu *sisb_gpu_create(sisb_gpu_loader loader, const char **error);
+void sisb_gpu_destroy(sisb_gpu *gpu);
+
+// Why the last call failed, or an empty string.
+const char *sisb_gpu_error(const sisb_gpu *gpu);
+
+// The same as the functions without "gpu" in the name.
+uint32_t *sisb_gpu_ssbump(sisb_gpu *gpu, const uint32_t *in, int32_t w, int32_t h, const sisb_options *options);
+int sisb_gpu_ssbump_buffer(sisb_gpu *gpu, const uint32_t *in, uint32_t *out, int32_t w, int32_t h, const sisb_options *options);
+uint32_t *sisb_gpu_ssbump_from_heights(sisb_gpu *gpu, const float *heights, int32_t w, int32_t h, const sisb_options *options);
+int sisb_gpu_ssbump_from_heights_buffer(sisb_gpu *gpu, const float *heights, uint32_t *out, int32_t w, int32_t h,
+                                        const sisb_options *options);
+
+// Copy the heights to the GPU once, and bake them into your own texture as often as you like.
+int sisb_gpu_set_image(sisb_gpu *gpu, const uint32_t *in, int32_t w, int32_t h, sisb_height_source source);
+int sisb_gpu_set_heights(sisb_gpu *gpu, const float *heights, int32_t w, int32_t h);
+int sisb_gpu_ssbump_texture(sisb_gpu *gpu, uint32_t texture, const sisb_options *options);
+```
+
+- **Context:** the one that you created `gpu` with has to be current for every call. The functions put back the OpenGL state that they change, and clear errors that you have not read with `glGetError` yet.
+- **Failure:** nothing falls back to the CPU on its own. Call the CPU version yourself if you want that.
+- **Your texture:** `GL_RGBA8`, 2D and the same size as the heights. Only the first level is written, so update the mipmaps after each bake.
+- **Kept heights:** the four functions that bake to memory replace the heights from `sisb_gpu_set_image` and `sisb_gpu_set_heights`.
+- **Size:** up to the largest texture of the GPU, normally 16384x16384. `sisb_gpu` keeps its textures for the next bake until you destroy it.
+- **Heights:** NaN and infinity give undefined pixels, and so can slopes in the thousands. The CPU version is not accurate for those either.
+- **Windows:** `wglGetProcAddress` is not enough as a loader, because it leaves out the functions of OpenGL 1.1. Get those from `opengl32.dll` with `GetProcAddress`.
+
 ## Defines
 
-Set these before including `si_ssbump.h`.
+Set these before including `si_ssbump.h` or `si_ssbump_gpu.h`.
 
 | Define | What it does |
 | --- | --- |
 | `SI_SSBUMP_IMPLEMENTATION` | Emits the code. Define it in one file only |
+| `SI_SSBUMP_GPU_IMPLEMENTATION` | Emits the code of `si_ssbump_gpu.h`, and of `si_ssbump.h` with it. Define it in one file only |
 | `SI_SSBUMP_STATIC` | Makes every function `static` |
 | `SISB_USE_SIMD 0` | Only uses scalar code |
 | `SISB_MALLOC(size)` and `SISB_FREE(ptr)` | Replace `malloc` and `free`. Define both |
