@@ -198,7 +198,7 @@ It is over a hundred times faster on the computer in [the table below](#quality-
 
 `directions`, `samples` and `maxDistance` trade speed for accuracy. The defaults suit most textures. Tall vertical walls need more, for example 32 samples and a distance of 256.
 
-Compile with optimizations. SSE2 is used by default on x86, and AVX2 (`-mavx2`, or `/arch:AVX2` with MSVC) is faster. These are times for a 2048x2048 height map, which has four times the pixels of a 1024x1024 one:
+Compile with optimizations. SSE2 is used by default on x86, and AVX2 (`-mavx2`, or `/arch:AVX2` with MSVC) is faster. These are times for a 2048x2048 height map:
 
 | Options | CPU, SSE2 | CPU, AVX2 | GPU |
 | --- | --- | --- | --- |

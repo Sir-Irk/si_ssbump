@@ -46,7 +46,7 @@ jobs:
           call "%vs%\VC\Auxiliary\Build\vcvarsall.bat" ${{ matrix.arch }}
           for %%l in (/TC /TP) do (
             echo --- cl %%l
-            cl /nologo /O2 /W3 %%l tests\test_gpu.c /Fe:test_gpu.exe user32.lib gdi32.lib opengl32.lib || exit /b 1
+            cl /nologo /O2 /W3 %%l tests\test_gpu.c /Fe:test_gpu.exe /link user32.lib gdi32.lib opengl32.lib || exit /b 1
             .\test_gpu.exe || exit /b 1
           )
 

@@ -1,6 +1,6 @@
 // Tests si_ssbump_gpu.h against si_ssbump.h, as C or as C++. Returns 0 if everything passes.
 //
-//     cl /TC tests\test_gpu.c user32.lib gdi32.lib opengl32.lib          (or /TP for C++)
+//     cl /TC tests\test_gpu.c /link user32.lib gdi32.lib opengl32.lib          (or /TP for C++)
 //     cc tests/test_gpu.c -lEGL -lm
 //
 // Without an OpenGL 4.3 context this only checks that it fails cleanly. Pass "need-gpu" to make that a failure.
