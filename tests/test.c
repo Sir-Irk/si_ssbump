@@ -402,6 +402,76 @@ check_occlusion_options(void)
 }
 
 static void
+check_occlusion_in_colors(void)
+{
+    int32_t n = 48;
+    float *heights = make_noise(n, n, 2.0f);
+    float *map = make_noise(n, n, 5.0f);
+    map[0] = -1.0f;
+    map[1] = 2.0f;
+    map[2] = NAN;
+    for (int32_t k = 0; k < 8; ++k) {
+        int useMap = k & 1;
+        sisb_options o = sisb_default_options();
+        o.scale = 2.0f;
+        o.shadowMode = k & 2 ? sisb_shadow_valve : sisb_shadow_diffuse;
+        o.flipY = k & 2;
+        if (k & 4) {
+            o.occlusionRadius = 9;
+            o.occlusionStrength = 1.7f;
+            o.brightness = 1.5f; // Bright areas clip, and only after the occlusion
+        }
+        uint32_t *plain = bake(heights, n, n, &o);
+        sisb_options changed = o;
+        changed.occlusionMap = map;
+        uint32_t *out = bake(heights, n, n, &changed);
+        expect(same_within(plain, out, n * n, 0), "an occlusion map does nothing on its own");
+        free(out);
+
+        if (useMap) o.occlusionMap = map;
+        changed = o;
+        changed.occlusionInAlpha = 1;
+        uint32_t *inAlpha = bake(heights, n, n, &changed);
+        changed.occlusionInColors = 1;
+        uint32_t *inBoth = bake(heights, n, n, &changed);
+        changed.occlusionInAlpha = 0;
+        uint32_t *inColors = bake(heights, n, n, &changed);
+        int separate = 1, multiplied = 1, fromMap = 1, darker = 0;
+        for (int32_t i = 0; i < n * n; ++i) {
+            separate = separate && (inAlpha[i] & 0xFFFFFFu) == (plain[i] & 0xFFFFFFu) && inBoth[i] >> 24 == inAlpha[i] >> 24 &&
+                       inColors[i] == (inBoth[i] | 0xFF000000u);
+            for (int32_t c = 0; c < 3; ++c) {
+                // Both factors are already rounded to 8 bits. A clipped color could have been any amount brighter.
+                float a = (float)channel(inAlpha[i], 3), light = (float)channel(plain[i], c), value = (float)channel(inColors[i], c);
+                float low = sisb__max(light - 0.51f, 0.0f) * sisb__max(a - 0.51f, 0.0f) / 255.0f - 0.51f;
+                float high = (light + 0.51f) * (a + 0.51f) / 255.0f + 0.51f;
+                multiplied = multiplied && value >= low && (value <= high || light == 255.0f);
+                darker = darker || value < light - 10.0f;
+            }
+            float expected = map[i] > 0.0f ? sisb__min(map[i], 1.0f) : 0.0f;
+            fromMap = fromMap && abs(channel(inAlpha[i], 3) - (int32_t)(powf(expected, o.occlusionStrength) * 255.0f + 0.5f)) <= 1;
+        }
+        expect(separate, "occlusion in colors and in alpha are separate");
+        expect(multiplied && darker, "colors are multiplied by the occlusion");
+        expect(!useMap || fromMap, "occlusion comes from the map");
+        free(plain); free(inAlpha); free(inBoth); free(inColors);
+    }
+    free(heights);
+    free(map);
+
+    // A flat surface shows the map itself. The clipped one is 0.57735 * 2 * 0.5 and not 1 * 0.5.
+    float flat[2] = {0.0f, 0.0f}, half[2] = {1.0f, 0.5f};
+    uint32_t out[2];
+    sisb_options o = sisb_default_options();
+    o.occlusionInColors = 1;
+    o.occlusionMap = half;
+    expect(sisb_ssbump_from_heights_buffer(flat, out, 2, 1, &o) && out[0] == 0xFF939393u && near_rgb(out[1], 74, 74, 74, 0), "map on a flat surface");
+    o.brightness = 2.0f;
+    expect(sisb_ssbump_from_heights_buffer(flat, out, 2, 1, &o) && near_rgb(out[0], 255, 255, 255, 0) && near_rgb(out[1], 147, 147, 147, 0),
+           "brightness clips after the occlusion");
+}
+
+static void
 check_wrap(void)
 {
     // Moving a tiling height map must only move the output
@@ -444,6 +514,9 @@ check_sizes(void)
             o.occlusionSamples = 11;
         }
         float *heights = make_noise(w, h, 0.0f);
+        float *map = make_noise(w, h, 1.0f);
+        o.occlusionInColors = i % 3 > 0;
+        o.occlusionMap = i % 3 > 1 ? map : NULL;
         uint32_t *whole = bake(heights, w, h, &o);
 
         // Rows baked in pieces match the whole image, and other rows stay as they were
@@ -461,6 +534,7 @@ check_sizes(void)
         expect(ok, "in place matches a new buffer");
         test_free(image);
         free(heights);
+        free(map);
         free(whole);
         free(rows);
     }
@@ -606,6 +680,7 @@ check_failures(void)
     // Extreme values must stay finite. The sanitizers catch bad float to int conversions.
     o = good;
     o.occlusionInAlpha = 1;
+    o.occlusionInColors = 1;
     o.maxDistance = INT32_MAX;
     o.samples = 40;
     o.occlusionRadius = INT32_MAX;
@@ -645,6 +720,7 @@ main(void)
     check_known_values();
     check_against_rays();
     check_occlusion_options();
+    check_occlusion_in_colors();
     check_wrap();
     check_sizes();
     check_sources_and_blur();

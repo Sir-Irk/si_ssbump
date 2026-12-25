@@ -14,7 +14,8 @@ The technique comes from [Valve's white paper by Chris Green](https://cdn.akamai
 
 Features:
  - Heights from an 8 bit height map or color texture, or float heights for 16 bit and float height maps
- - Ambient occlusion in the alpha channel, with its own strength, radius and quality
+ - Ambient occlusion in the alpha channel or baked into the colors, with its own strength, radius and quality
+ - Can bake in an ambient occlusion map that you already have
  - Wrap-around edges for textures that tile
  - No random rays, so no noise
  - A mode that matches the shadows of Valve's `height2ssbump`
@@ -94,7 +95,7 @@ LightmappedGeneric
 
 In the Source SDK 2013, `$ssbump` works in `LightmappedGeneric` and `WorldVertexTransition`, which are for brushes and displacements. The model shader, `VertexLitGeneric`, does not have it.
 
-Its shaders add up the three lightmaps directly, which makes flat surfaces brighter than with a normal map. If that is a problem, set `brightness` to 0.57735. They also do not use ambient occlusion from alpha.
+Its shaders add up the three lightmaps directly, which makes flat surfaces brighter than with a normal map. If that is a problem, set `brightness` to 0.57735. They also do not use ambient occlusion from alpha, but you can [bake it into the colors](#ambient-occlusion).
 
 ### What the channels mean
 
@@ -138,6 +139,17 @@ options.occlusionInAlpha = 1;
 options.occlusionStrength = 1.5f; // 0 is none, 1 is the real amount, and above 1 is darker
 options.occlusionRadius = 32;     // Fades out over this many pixels
 ```
+
+For shaders that ignore alpha, like those of the Source engine, `occlusionInColors` multiplies red, green and blue by the ambient occlusion instead. You can also bake in a map that you already have:
+
+```C
+float *occlusion = malloc(w * h * sizeof(float));
+sisb_height_map_buffer(aoImage, occlusion, w, h, sisb_height_red); // The same size as the height map
+options.occlusionInColors = 1;
+options.occlusionMap = occlusion; // Leave this out to use the ambient occlusion of the heights
+```
+
+The shadows already block some of the same light, so this darkens low areas twice. If that is too dark, lower `shadow` or `occlusionStrength`.
 
 This library does not cast rays, so there is no ray count. `occlusionDirections` and `occlusionSamples` take its place. [API.md](API.md#options) explains them.
 
