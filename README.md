@@ -11,10 +11,11 @@ Features:
  - Ambient occlusion in the alpha channel
  - Wrap-around edges for textures that tile
  - No random rays, so no noise
+ - A mode that matches the shadows of Valve's `height2ssbump`
  - SSE2 and AVX2 code paths, with a scalar fallback for other CPUs
  - Can bake rows separately, to split the work over your own threads
 
-The library follows the published conventions of Valve's Source engine, but its output has not been compared with Valve's tools yet.
+The output has the same channel order and brightness as Valve's `height2ssbump`. See [Matching Valve's height2ssbump](#matching-valves-height2ssbump).
 
 ### Basic Usage:
 
@@ -75,6 +76,19 @@ Without shadows this is the same as `dot(normal, lightDirection)`. Do not turn t
 The shadows are soft and approximate, because only three directions are stored. Low areas also get darker when the light comes straight at them, where a real shadow would not reach.
 
 `examples/example.c` bakes a wall of rocks and lights it with OpenGL, with a flashlight and with baked lightmaps. It only needs [GLFW](https://www.glfw.org). [examples/ssbump.frag](examples/ssbump.frag) has all of the lighting, with comments.
+
+### Matching Valve's height2ssbump
+
+By default, light from low angles counts less, like on a real matte surface. Valve's tool counts light from every angle the same, which gives darker and wider shadows. This gets close to its output:
+
+```C
+options.shadowMode = sisb_shadow_valve;
+options.scale = bumpscale / 8.0f;         // The bumpscale you would give to height2ssbump
+options.edge = sisb_edge_wrap;            // Valve's tool always wraps
+options.heightSource = sisb_height_alpha; // Valve's tool reads heights from alpha
+```
+
+This was compared with the version of the tool from Portal 2. Some differences remain. Valve's output is shifted half a pixel up and to the left, has some noise because it casts a limited number of rays, and keeps the heights in alpha. This library lines up with the height map, and its alpha is 255 or ambient occlusion. Valve's smoothing filter (`-f`) is not included either.
 
 ### Quality and speed
 

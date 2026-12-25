@@ -41,6 +41,7 @@ Always start from `sisb_default_options()` and change what you need. A zeroed st
 | `edge` | `sisb_edge_clamp` | What lies past the border. Use `sisb_edge_wrap` for textures that tile |
 | `occlusionInAlpha` | `0` | Set to 1 to write ambient occlusion to alpha, which is 255 otherwise |
 | `flipY` | `0` | Set to 1 to swap green and blue, for textures with y pointing up |
+| `shadowMode` | `sisb_shadow_diffuse` | How light from low angles counts. `sisb_shadow_diffuse` counts it less, like a real matte surface. `sisb_shadow_valve` counts every angle the same, like Valve's `height2ssbump`, which gives darker and wider shadows. Does not change ambient occlusion |
 
 ## Defines
 

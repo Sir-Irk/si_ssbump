@@ -181,7 +181,7 @@ height_at(const float *heights, int32_t n, float x, float y)
 
 // Casts rays evenly over the sphere from one pixel. Shares no code with the horizon search, only the definition of the output.
 static void
-ray_cast(const float *heights, int32_t n, float relief, int32_t px, int32_t py, float *result)
+ray_cast(const float *heights, int32_t n, float relief, int32_t px, int32_t py, sisb_shadow_mode mode, float *result)
 {
     static const float basis[3][3] = {
         {0.8164966f, 0, 0.5773503f}, {-0.4082483f, 0.7071068f, 0.5773503f}, {-0.4082483f, -0.7071068f, 0.5773503f}};
@@ -196,19 +196,22 @@ ray_cast(const float *heights, int32_t n, float relief, int32_t px, int32_t py, 
         float across = sqrtf(1.0f - z * z);
         float cx = cosf(angle), cy = sinf(angle);
         float facing = z - (gx * cx + gy * cy) * across;
-        if (facing <= 0.0f) continue;
 
-        int visible = 1;
-        for (float d = 1.0f; visible && d < 256.0f; d += 0.5f) {
-            float ray = start * relief + d * z / across;
-            if (ray > relief) break; // Heights are 0 to 1, so nothing is above this
-            visible = height_at(heights, n, (float)px + cx * d, (float)py + cy * d) * relief <= ray;
+        // Valve mode looks from half a pixel up, and only above the horizontal. Alpha is the same in both modes.
+        int visible[2] = {1, 1};
+        for (int32_t k = 0; k < 2; ++k) {
+            for (float d = 1.0f; visible[k] && d < 256.0f; d += 0.5f) {
+                float ray = start * relief + d * z / across + (k ? 0.5f : 0.0f);
+                if (ray > relief) break; // Heights are 0 to 1, so nothing is above this
+                visible[k] = height_at(heights, n, (float)px + cx * d, (float)py + cy * d) * relief <= ray;
+            }
         }
         for (int32_t c = 0; c < 4; ++c) {
-            float weight = facing;
+            int valve = c < 3 && mode == sisb_shadow_valve;
+            float weight = valve ? (z > 0.0f ? 1.0f : 0.0f) : sisb__max(facing, 0.0f);
             if (c < 3) weight *= sisb__max((cx * basis[c][0] + cy * basis[c][1]) * across + z * basis[c][2], 0.0f);
             all[c] += weight;
-            if (visible) open[c] += weight;
+            if (visible[valve]) open[c] += weight;
         }
     }
     float length = sqrtf(1.0f + gx * gx + gy * gy);
@@ -231,11 +234,14 @@ check_against_rays(void)
     }
 
     // Limits are RMS and worst errors in 8 bit levels
-    struct { const char *name; const float *heights; float scale, rms, worst; int32_t directions, samples; } tests[] = {
-        {"smooth, defaults", smooth, 1.0f, 1.0f, 5.0f, 16, 16},
-        {"smooth and deep, defaults", smooth, 2.0f, 2.5f, 8.0f, 16, 16},
-        {"smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128},
-        {"blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128},
+    struct { const char *name; const float *heights; float scale, rms, worst; int32_t directions, samples; sisb_shadow_mode mode; } tests[] = {
+        {"smooth, defaults", smooth, 1.0f, 1.0f, 5.0f, 16, 16, sisb_shadow_diffuse},
+        {"smooth and deep, defaults", smooth, 2.0f, 2.5f, 8.0f, 16, 16, sisb_shadow_diffuse},
+        {"smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_diffuse},
+        {"blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_diffuse},
+        {"valve mode, smooth, defaults", smooth, 1.0f, 1.5f, 5.0f, 16, 16, sisb_shadow_valve},
+        {"valve mode, smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_valve},
+        {"valve mode, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_valve},
     };
     for (size_t t = 0; t < sizeof(tests) / sizeof(tests[0]); ++t) {
         sisb_options o = sisb_default_options();
@@ -244,13 +250,14 @@ check_against_rays(void)
         o.samples = tests[t].samples;
         o.edge = sisb_edge_wrap;
         o.occlusionInAlpha = 1;
+        o.shadowMode = tests[t].mode;
         uint32_t *out = bake(tests[t].heights, n, n, &o);
         double sum = 0.0, worst = 0.0;
         int32_t count = 0;
         for (int32_t y = 1; y < n; y += 5) {
             for (int32_t x = 2; x < n; x += 5) {
                 float expected[4];
-                ray_cast(tests[t].heights, n, o.scale * 8.0f, x, y, expected);
+                ray_cast(tests[t].heights, n, o.scale * 8.0f, x, y, o.shadowMode, expected);
                 for (int32_t c = 0; c < 4; ++c) {
                     double error = fabs(channel(out[y * n + x], c) - (double)expected[c]);
                     sum += error * error;
@@ -400,15 +407,15 @@ check_simd(void)
             float *surfaceA = new_floats(count, 1), *surfaceB = new_floats(count, 1);
 
             sisb__sample sample = {row0, row1, 0.1f, 0.2f, 0.3f, 0.4f};
-            sisb__raise_row(&sample, center, horizonA, 0, count, 0.9f);
-            sisb__raise_row_simd(&sample, center, horizonB, 0, count, 0.9f);
+            sisb__raise_row(&sample, center, horizonA, 0, count, 0.9f, 0.05f);
+            sisb__raise_row_simd(&sample, center, horizonB, 0, count, 0.9f, 0.05f);
             expect(close_floats(horizonA, horizonB, count, 1e-5f), "SIMD raise row");
 
             sisb__surface_row(slopeX, slopeY, surfaceA, horizonA, 0, count, 0.6f, -0.8f);
             sisb__surface_row_simd(slopeX, slopeY, surfaceB, horizonB, 0, count, 0.6f, -0.8f);
             expect(close_floats(surfaceA, surfaceB, count, 1e-5f) && close_floats(horizonA, horizonB, count, 1e-5f), "SIMD surface row");
 
-            for (int32_t light = 0; light < 4; ++light) {
+            for (int32_t light = 0; light < 7; ++light) {
                 float *openA = copy_floats(center, count), *openB = copy_floats(center, count);
                 float *allA = copy_floats(center, count), *allB = copy_floats(center, count);
                 // The same input for both, so that this only measures the light
@@ -416,6 +423,10 @@ check_simd(void)
                     float across = 0.7f * (float)(light - 1);
                     sisb__light_row(surfaceA, horizonA, openA, allA, 0, count, across, 0.57735f);
                     sisb__light_row_simd(surfaceA, horizonA, openB, allB, 0, count, across, 0.57735f);
+                } else if (light < 6) {
+                    float across = 0.7f * (float)(light - 4);
+                    sisb__even_light_row(horizonA, openA, allA, 0, count, across, 0.57735f);
+                    sisb__even_light_row_simd(horizonA, openB, allB, 0, count, across, 0.57735f);
                 } else {
                     sisb__ambient_row(surfaceA, horizonA, openA, allA, 0, count);
                     sisb__ambient_row_simd(surfaceA, horizonA, openB, allB, 0, count);
@@ -423,7 +434,7 @@ check_simd(void)
                 // Terms cancel out on steep surfaces, so the error grows with the slope
                 float slack = 1e-5f * sisb__max(1.0f, sisb__min(steepness[k], SISB__MAX_SLOPE) * 0.1f);
                 expect(close_floats(openA, openB, count, slack) && close_floats(allA, allB, count, slack),
-                       light < 3 ? "SIMD light row" : "SIMD ambient row");
+                       light < 3 ? "SIMD light row" : light < 6 ? "SIMD even light row" : "SIMD ambient row");
                 free(openA); free(openB); free(allA); free(allB);
             }
             free(noise); free(slopeX); free(slopeY); free(center); free(row0); free(row1);
@@ -457,6 +468,8 @@ check_failures(void)
     expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "0 samples fail");
     o = good; o.maxDistance = 0;
     expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "0 distance fails");
+    o = good; o.shadowMode = (sisb_shadow_mode)2;
+    expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "unknown shadow mode fails");
     expect(!sisb_ssbump_rows_buffer(heights, out, 2, 2, 1, 2, NULL) && !sisb_ssbump_rows_buffer(heights, out, 2, 2, -1, 1, NULL),
            "rows outside the image fail");
     expect(sisb_ssbump_rows_buffer(heights, out, 2, 2, 2, 0, NULL), "no rows is fine");
@@ -467,13 +480,16 @@ check_failures(void)
     o.maxDistance = INT32_MAX;
     o.samples = 40;
     static const float scales[] = {0.0f, -1.0f, 1e-30f, 1e10f, 1e38f, -1e38f};
-    for (int32_t i = 0; i < 6; ++i) {
-        o.scale = scales[i];
+    for (int32_t i = 0; i < 12; ++i) {
+        o.scale = scales[i % 6];
+        o.shadowMode = i < 6 ? sisb_shadow_diffuse : sisb_shadow_valve;
         o.edge = i & 1 ? sisb_edge_wrap : sisb_edge_clamp;
         expect(sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "extreme scale");
     }
     float bad[4] = {NAN, INFINITY, -INFINITY, 0};
     expect(sisb_ssbump_from_heights_buffer(bad, out, 2, 2, &good), "NaN and infinity");
+    o = good; o.shadowMode = sisb_shadow_valve;
+    expect(sisb_ssbump_from_heights_buffer(bad, out, 2, 2, &o), "NaN and infinity in valve mode");
 
     // Fail each allocation in turn
     o = good;
