@@ -42,6 +42,12 @@ Always start from `sisb_default_options()` and change what you need. A zeroed st
 | `occlusionInAlpha` | `0` | Set to 1 to write ambient occlusion to alpha, which is 255 otherwise |
 | `flipY` | `0` | Set to 1 to swap green and blue, for textures with y pointing up |
 | `shadowMode` | `sisb_shadow_diffuse` | How light from low angles counts. `sisb_shadow_diffuse` counts it less, like a real matte surface. `sisb_shadow_valve` counts every angle the same, like Valve's `height2ssbump`, which gives darker and wider shadows. Does not change ambient occlusion |
+| `occlusionStrength` | `1` | Strength of the ambient occlusion. 0 is none, and above 1 makes it darker. It is a power, so 2 squares the occlusion and open areas stay white |
+| `occlusionRadius` | `0` | Occlusion gets weaker with distance and is gone this many pixels away. 0 uses `maxDistance`, without the fade |
+| `occlusionDirections` | `0` | Directions to search for ambient occlusion around each pixel. 0 uses `directions` |
+| `occlusionSamples` | `0` | Heights to check along each of those directions. 0 uses `samples` |
+
+The `occlusion` options only change the ambient occlusion in alpha, never red, green and blue. They do nothing unless `occlusionInAlpha` is set. Setting any of the last three makes baking slower, because ambient occlusion then needs a search of its own. The radius costs the most.
 
 ## Defines
 

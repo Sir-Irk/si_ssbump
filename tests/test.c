@@ -180,8 +180,9 @@ height_at(const float *heights, int32_t n, float x, float y)
 }
 
 // Casts rays evenly over the sphere from one pixel. Shares no code with the horizon search, only the definition of the output.
+// With a radius, what a ray hits blocks less of the ambient light the further away it is.
 static void
-ray_cast(const float *heights, int32_t n, float relief, int32_t px, int32_t py, sisb_shadow_mode mode, float *result)
+ray_cast(const float *heights, int32_t n, float relief, int32_t px, int32_t py, sisb_shadow_mode mode, float radius, float *result)
 {
     static const float basis[3][3] = {
         {0.8164966f, 0, 0.5773503f}, {-0.4082483f, 0.7071068f, 0.5773503f}, {-0.4082483f, -0.7071068f, 0.5773503f}};
@@ -199,11 +200,13 @@ ray_cast(const float *heights, int32_t n, float relief, int32_t px, int32_t py, 
 
         // Valve mode looks from half a pixel up, and only above the horizontal. Alpha is the same in both modes.
         int visible[2] = {1, 1};
+        float hit = 1.0f;
         for (int32_t k = 0; k < 2; ++k) {
             for (float d = 1.0f; visible[k] && d < 256.0f; d += 0.5f) {
                 float ray = start * relief + d * z / across + (k ? 0.5f : 0.0f);
                 if (ray > relief) break; // Heights are 0 to 1, so nothing is above this
                 visible[k] = height_at(heights, n, (float)px + cx * d, (float)py + cy * d) * relief <= ray;
+                if (k == 0) hit = d;
             }
         }
         for (int32_t c = 0; c < 4; ++c) {
@@ -212,6 +215,7 @@ ray_cast(const float *heights, int32_t n, float relief, int32_t px, int32_t py, 
             if (c < 3) weight *= sisb__max((cx * basis[c][0] + cy * basis[c][1]) * across + z * basis[c][2], 0.0f);
             all[c] += weight;
             if (visible[valve]) open[c] += weight;
+            else if (c == 3 && radius > 0.0f) open[c] += weight * sisb__min(hit * hit / (radius * radius), 1.0f);
         }
     }
     float length = sqrtf(1.0f + gx * gx + gy * gy);
@@ -234,14 +238,17 @@ check_against_rays(void)
     }
 
     // Limits are RMS and worst errors in 8 bit levels
-    struct { const char *name; const float *heights; float scale, rms, worst; int32_t directions, samples; sisb_shadow_mode mode; } tests[] = {
-        {"smooth, defaults", smooth, 1.0f, 1.0f, 5.0f, 16, 16, sisb_shadow_diffuse},
-        {"smooth and deep, defaults", smooth, 2.0f, 2.5f, 8.0f, 16, 16, sisb_shadow_diffuse},
-        {"smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_diffuse},
-        {"blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_diffuse},
-        {"valve mode, smooth, defaults", smooth, 1.0f, 1.5f, 5.0f, 16, 16, sisb_shadow_valve},
-        {"valve mode, smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_valve},
-        {"valve mode, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_valve},
+    struct { const char *name; const float *heights; float scale, rms, worst;
+             int32_t directions, samples; sisb_shadow_mode mode; int32_t radius; } tests[] = {
+        {"smooth, defaults", smooth, 1.0f, 1.0f, 5.0f, 16, 16, sisb_shadow_diffuse, 0},
+        {"smooth and deep, defaults", smooth, 2.0f, 2.5f, 8.0f, 16, 16, sisb_shadow_diffuse, 0},
+        {"smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_diffuse, 0},
+        {"blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_diffuse, 0},
+        {"valve mode, smooth, defaults", smooth, 1.0f, 1.5f, 5.0f, 16, 16, sisb_shadow_valve, 0},
+        {"valve mode, smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_valve, 0},
+        {"valve mode, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_valve, 0},
+        {"occlusion radius, smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_diffuse, 12},
+        {"occlusion radius, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_valve, 12},
     };
     for (size_t t = 0; t < sizeof(tests) / sizeof(tests[0]); ++t) {
         sisb_options o = sisb_default_options();
@@ -251,13 +258,15 @@ check_against_rays(void)
         o.edge = sisb_edge_wrap;
         o.occlusionInAlpha = 1;
         o.shadowMode = tests[t].mode;
+        o.occlusionRadius = tests[t].radius;
+        float fadeEnd = o.occlusionRadius > 0 ? (float)o.occlusionRadius + 1.0f : 0.0f;
         uint32_t *out = bake(tests[t].heights, n, n, &o);
         double sum = 0.0, worst = 0.0;
         int32_t count = 0;
         for (int32_t y = 1; y < n; y += 5) {
             for (int32_t x = 2; x < n; x += 5) {
                 float expected[4];
-                ray_cast(tests[t].heights, n, o.scale * 8.0f, x, y, o.shadowMode, expected);
+                ray_cast(tests[t].heights, n, o.scale * 8.0f, x, y, o.shadowMode, fadeEnd, expected);
                 for (int32_t c = 0; c < 4; ++c) {
                     double error = fabs(channel(out[y * n + x], c) - (double)expected[c]);
                     sum += error * error;
@@ -285,6 +294,111 @@ same_within(const uint32_t *a, const uint32_t *b, int32_t count, int32_t slack)
         }
     }
     return 1;
+}
+
+static void
+check_occlusion_options(void)
+{
+    int32_t n = 48;
+    float *heights = make_noise(n, n, 2.0f);
+    for (int32_t mode = 0; mode < 2; ++mode) {
+        sisb_options o = sisb_default_options();
+        o.scale = 2.0f;
+        o.occlusionInAlpha = 1;
+        o.shadowMode = mode ? sisb_shadow_valve : sisb_shadow_diffuse;
+        uint32_t *normal = bake(heights, n, n, &o);
+
+        // The same search written out in full changes nothing
+        sisb_options changed = o;
+        changed.occlusionDirections = o.directions;
+        changed.occlusionSamples = o.samples;
+        uint32_t *out = bake(heights, n, n, &changed);
+        expect(same_within(normal, out, n * n, 0), "occlusion with the settings of the shadows");
+        free(out);
+
+        // Changing the search gives the alpha of a bake that uses it for the shadows too, and leaves the colors alone.
+        // The last one also has a radius.
+        for (int32_t k = 0; k < 4; ++k) {
+            sisb_options all = o;
+            changed = o;
+            if (k == 3) all.occlusionRadius = changed.occlusionRadius = 6;
+            if (k == 0 || k >= 2) all.directions = changed.occlusionDirections = 40;
+            if (k >= 1) all.samples = changed.occlusionSamples = 5;
+            uint32_t *expected = bake(heights, n, n, &all);
+            out = bake(heights, n, n, &changed);
+            int ok = 1, differs = 0;
+            for (int32_t i = 0; i < n * n; ++i) {
+                ok = ok && out[i] == ((normal[i] & 0xFFFFFFu) | (expected[i] & 0xFF000000u));
+                differs = differs || out[i] != normal[i];
+            }
+            expect(ok, "occlusion search only changes alpha");
+            expect(differs, "occlusion search changes alpha");
+            changed.shadow = 0.0f;
+            uint32_t *unlit = bake(heights, n, n, &changed);
+            for (int32_t i = 0; i < n * n; ++i) {
+                ok = ok && unlit[i] >> 24 == out[i] >> 24;
+            }
+            expect(ok, "occlusion search without shadows");
+            changed.occlusionInAlpha = 0;
+            free(unlit);
+            free(out);
+            changed.shadow = 1.0f;
+            out = bake(heights, n, n, &changed);
+            for (int32_t i = 0; i < n * n; ++i) {
+                ok = ok && out[i] == (normal[i] | 0xFF000000u);
+            }
+            expect(ok, "occlusion options do nothing without occlusionInAlpha");
+            free(expected);
+            free(out);
+        }
+
+        static const float strengths[] = {0.0f, 0.5f, 2.0f, -1.0f, NAN};
+        for (int32_t k = 0; k < 5; ++k) {
+            float power = strengths[k] > 0.0f ? strengths[k] : 0.0f;
+            changed = o;
+            changed.occlusionStrength = strengths[k];
+            out = bake(heights, n, n, &changed);
+            int ok = 1;
+            for (int32_t i = 0; i < n * n; ++i) {
+                // "normal" is already rounded to 8 bits, so allow for what the power does to that
+                float low = powf(sisb__max((float)channel(normal[i], 3) - 0.51f, 0.0f) / 255.0f, power) * 255.0f;
+                float high = powf(sisb__min((float)channel(normal[i], 3) + 0.51f, 255.0f) / 255.0f, power) * 255.0f;
+                float alpha = (float)channel(out[i], 3);
+                ok = ok && (out[i] & 0xFFFFFFu) == (normal[i] & 0xFFFFFFu) && alpha >= low - 0.51f && alpha <= high + 0.51f;
+            }
+            expect(ok, "occlusion strength is a power");
+            free(out);
+        }
+        free(normal);
+    }
+    free(heights);
+
+    // A cliff 4 pixels away only counts when the radius reaches it
+    n = 33;
+    float *cliff = new_floats(n, n);
+    for (int32_t i = 0; i < n * n; ++i) {
+        cliff[i] = i % n >= 20 ? 1.0f : 0.0f;
+    }
+    sisb_options o = sisb_default_options();
+    o.occlusionInAlpha = 1;
+    o.occlusionRadius = 3;
+    uint32_t *out = bake(cliff, n, n, &o);
+    expect(channel(out[16 * n + 16], 3) == 255 && channel(out[16 * n + 16], 0) < 147, "occlusion radius short of a cliff");
+    free(out);
+    int32_t last = 255;
+    for (int32_t radius = 5; radius <= 80; radius *= 2) {
+        o.occlusionRadius = radius;
+        out = bake(cliff, n, n, &o);
+        int32_t alpha = channel(out[16 * n + 16], 3);
+        expect(alpha < last, "a larger occlusion radius is darker");
+        last = alpha;
+        free(out);
+    }
+    o.occlusionRadius = 0;
+    out = bake(cliff, n, n, &o);
+    expect(channel(out[16 * n + 16], 3) <= last && last < 215, "a large occlusion radius comes close to no fade");
+    free(out);
+    free(cliff);
 }
 
 static void
@@ -323,6 +437,12 @@ check_sizes(void)
         o.occlusionInAlpha = 1;
         o.directions = 7;
         o.samples = 9;
+        if (i & 1) {
+            o.occlusionStrength = 1.5f;
+            o.occlusionRadius = 20;
+            o.occlusionDirections = 5;
+            o.occlusionSamples = 11;
+        }
         float *heights = make_noise(w, h, 0.0f);
         uint32_t *whole = bake(heights, w, h, &o);
 
@@ -415,7 +535,7 @@ check_simd(void)
             sisb__surface_row_simd(slopeX, slopeY, surfaceB, horizonB, 0, count, 0.6f, -0.8f);
             expect(close_floats(surfaceA, surfaceB, count, 1e-5f) && close_floats(horizonA, horizonB, count, 1e-5f), "SIMD surface row");
 
-            for (int32_t light = 0; light < 7; ++light) {
+            for (int32_t light = 0; light < 8; ++light) {
                 float *openA = copy_floats(center, count), *openB = copy_floats(center, count);
                 float *allA = copy_floats(center, count), *allB = copy_floats(center, count);
                 // The same input for both, so that this only measures the light
@@ -427,9 +547,12 @@ check_simd(void)
                     float across = 0.7f * (float)(light - 4);
                     sisb__even_light_row(horizonA, openA, allA, 0, count, across, 0.57735f);
                     sisb__even_light_row_simd(horizonA, openB, allB, 0, count, across, 0.57735f);
-                } else {
+                } else if (light < 7) {
                     sisb__ambient_row(surfaceA, horizonA, openA, allA, 0, count);
                     sisb__ambient_row_simd(surfaceA, horizonA, openB, allB, 0, count);
+                } else {
+                    sisb__weighted_ambient_row(surfaceA, horizonA, openA, 0, count, 0.7f);
+                    sisb__weighted_ambient_row_simd(surfaceA, horizonA, openB, 0, count, 0.7f);
                 }
                 // Terms cancel out on steep surfaces, so the error grows with the slope
                 float slack = 1e-5f * sisb__max(1.0f, sisb__min(steepness[k], SISB__MAX_SLOPE) * 0.1f);
@@ -468,6 +591,12 @@ check_failures(void)
     expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "0 samples fail");
     o = good; o.maxDistance = 0;
     expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "0 distance fails");
+    o = good; o.occlusionRadius = -1;
+    expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "negative occlusion radius fails");
+    o = good; o.occlusionDirections = -1;
+    expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "negative occlusion directions fail");
+    o = good; o.occlusionSamples = -1;
+    expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "negative occlusion samples fail");
     o = good; o.shadowMode = (sisb_shadow_mode)2;
     expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "unknown shadow mode fails");
     expect(!sisb_ssbump_rows_buffer(heights, out, 2, 2, 1, 2, NULL) && !sisb_ssbump_rows_buffer(heights, out, 2, 2, -1, 1, NULL),
@@ -479,6 +608,10 @@ check_failures(void)
     o.occlusionInAlpha = 1;
     o.maxDistance = INT32_MAX;
     o.samples = 40;
+    o.occlusionRadius = INT32_MAX;
+    o.occlusionSamples = INT32_MAX;
+    o.occlusionDirections = 1;
+    o.occlusionStrength = 1e38f;
     static const float scales[] = {0.0f, -1.0f, 1e-30f, 1e10f, 1e38f, -1e38f};
     for (int32_t i = 0; i < 12; ++i) {
         o.scale = scales[i % 6];
@@ -511,6 +644,7 @@ main(void)
 {
     check_known_values();
     check_against_rays();
+    check_occlusion_options();
     check_wrap();
     check_sizes();
     check_sources_and_blur();
