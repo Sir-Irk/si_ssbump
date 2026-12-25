@@ -192,13 +192,22 @@ sisb_gpu_ssbump_texture(gpu, texture, &options);
 
 There is nothing extra to link. If the linker says that functions like `sisb_ssbump` are defined more than once, remove `SI_SSBUMP_IMPLEMENTATION` from your other file.
 
-A 2048x2048 texture with ambient occlusion takes about 5 ms on a Radeon RX 6800 XT, or 8 ms with the result back in memory. One core of a Ryzen 5 5600X takes over half a second. macOS stops at OpenGL 4.1, so use the CPU version there. [API.md](API.md#baking-on-the-gpu) has the details.
+It is over a hundred times faster on the computer in [the table below](#quality-and-speed). macOS stops at OpenGL 4.1, so use the CPU version there. [API.md](API.md#baking-on-the-gpu) has the details.
 
 ### Quality and speed
 
-`directions`, `samples` and `maxDistance` trade speed for accuracy. The defaults suit most textures, and a 1024x1024 image takes about a quarter of a second on one core of a Ryzen 5 5600X. Tall vertical walls need more, for example 32 samples and a distance of 256.
+`directions`, `samples` and `maxDistance` trade speed for accuracy. The defaults suit most textures. Tall vertical walls need more, for example 32 samples and a distance of 256.
 
-Compile with optimizations. SSE2 is used by default on x86. AVX2 (`-mavx2`, or `/arch:AVX2` with MSVC) can be a little faster.
+Compile with optimizations. SSE2 is used by default on x86, and AVX2 (`-mavx2`, or `/arch:AVX2` with MSVC) is faster. These are times for a 2048x2048 height map, which has four times the pixels of a 1024x1024 one:
+
+| Options | CPU, SSE2 | CPU, AVX2 | GPU |
+| --- | --- | --- | --- |
+| Defaults | 1.00 s | 0.69 s | 5 ms |
+| `occlusionInAlpha` | 1.20 s | 0.91 s | 5 ms |
+| and `occlusionRadius` 32 | 3.63 s | 2.25 s | 11 ms |
+| and 8 occlusion directions and samples | 1.80 s | 1.09 s | 6 ms |
+
+The CPU is one core of a Ryzen 5 5600X, and the GPU is a Radeon RX 6800 XT that bakes into a texture. Getting the result back into memory adds about 4 ms.
 
 ### License
 
