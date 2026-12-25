@@ -1,0 +1,513 @@
+// Tests si_ssbump.h, as C or as C++. Returns 0 if everything passes.
+//
+//     cl /TC tests\test.c          (or /TP for C++)
+//     cc tests/test.c -lm
+//
+// Compares the baker with values worked out by hand and with a ray caster, and walks awkward image sizes.
+// Buffers are exact-size heap blocks so that a sanitizer build catches any overrun.
+#include <stdio.h>
+#include <stdlib.h>
+
+// Counts allocations, and fails the one that "allocsUntilFailure" counts down to.
+static int allocsMade = 0;
+static int allocsLive = 0;
+static int allocsUntilFailure = -1;
+
+static void *
+test_malloc(size_t size)
+{
+    if (allocsUntilFailure >= 0 && allocsUntilFailure-- == 0) return NULL;
+    ++allocsMade;
+    ++allocsLive;
+    return malloc(size);
+}
+
+static void
+test_free(void *ptr)
+{
+    if (ptr) --allocsLive;
+    free(ptr);
+}
+
+#define SISB_MALLOC(size) test_malloc(size)
+#define SISB_FREE(ptr) test_free(ptr)
+#define SI_SSBUMP_IMPLEMENTATION
+#include "../si_ssbump.h"
+
+static int failures = 0;
+
+static void
+expect(int ok, const char *what)
+{
+    if (!ok) {
+        ++failures;
+        printf("  FAIL %s\n", what);
+    }
+}
+
+static int32_t
+channel(uint32_t pixel, int32_t c)
+{
+    return (int32_t)((pixel >> (c * 8)) & 0xFFu);
+}
+
+static int
+near_rgb(uint32_t pixel, int32_t r, int32_t g, int32_t b, int32_t slack)
+{
+    return abs(channel(pixel, 0) - r) <= slack && abs(channel(pixel, 1) - g) <= slack && abs(channel(pixel, 2) - b) <= slack;
+}
+
+static float *
+new_floats(int32_t w, int32_t h)
+{
+    float *p = (float *)calloc((size_t)w * h, sizeof(float));
+    if (!p) exit(2);
+    return p;
+}
+
+static uint32_t *
+bake(const float *heights, int32_t w, int32_t h, const sisb_options *options)
+{
+    uint32_t *out = (uint32_t *)malloc((size_t)w * h * sizeof(uint32_t));
+    if (!out || !sisb_ssbump_from_heights_buffer(heights, out, w, h, options)) {
+        printf("  FAIL bake %dx%d\n", (int)w, (int)h);
+        exit(1);
+    }
+    return out;
+}
+
+static float *
+make_noise(int32_t w, int32_t h, float blur)
+{
+    float *p = new_floats(w, h);
+    uint32_t s = 1;
+    for (int32_t i = 0; i < w * h; ++i) {
+        s = s * 1664525u + 1013904223u;
+        p[i] = (float)((s >> 8) & 0xFFFFu) / 65535.0f;
+    }
+    sisb_blur_height_map(p, NULL, w, h, blur, sisb_edge_wrap);
+    float lo = p[0], hi = p[0];
+    for (int32_t i = 0; i < w * h; ++i) {
+        lo = sisb__min(lo, p[i]);
+        hi = sisb__max(hi, p[i]);
+    }
+    for (int32_t i = 0; hi > lo && i < w * h; ++i) {
+        p[i] = (p[i] - lo) / (hi - lo);
+    }
+    return p;
+}
+
+static void
+check_known_values(void)
+{
+    int32_t n = 33;
+    float *flat = new_floats(n, n);
+    sisb_options o = sisb_default_options();
+    o.occlusionInAlpha = 1;
+    uint32_t *out = bake(flat, n, n, &o);
+    int ok = 1;
+    for (int32_t i = 0; i < n * n; ++i) {
+        ok = ok && out[i] == (147u | 147u << 8 | 147u << 16 | 255u << 24);
+    }
+    expect(ok, "flat is 147 and fully open");
+    free(out);
+
+    o.brightness = 0.57735027f;
+    out = bake(flat, n, n, &o);
+    expect(near_rgb(out[0], 85, 85, 85, 0), "flat is 85 at brightness 0.577");
+    free(out);
+
+    // A ramp that rises 1 pixel per pixel to the right has the normal (-1, 0, 1) / sqrt(2) and nothing to shadow it.
+    // Red: (0.57735 - 0.81650) / sqrt(2) < 0. Green and blue: (0.57735 + 0.40825) / sqrt(2) = 0.69692, or 178.
+    o = sisb_default_options();
+    float *ramp = new_floats(n, n);
+    for (int32_t i = 0; i < n * n; ++i) {
+        ramp[i] = (float)(i % n) / 8.0f;
+    }
+    o.maxDistance = 8;
+    out = bake(ramp, n, n, &o);
+    expect(near_rgb(out[16 * n + 16], 0, 178, 178, 1), "ramp to the right");
+    free(out);
+
+    // Rising down the image: (0, -1, 1) / sqrt(2). Red 0.40825 or 104, green < 0, blue 0.90825 or 232.
+    for (int32_t i = 0; i < n * n; ++i) {
+        ramp[i] = (float)(i / n) / 8.0f;
+    }
+    out = bake(ramp, n, n, &o);
+    expect(near_rgb(out[16 * n + 16], 104, 0, 232, 1), "ramp down the image");
+    free(out);
+    o.flipY = 1;
+    out = bake(ramp, n, n, &o);
+    expect(near_rgb(out[16 * n + 16], 104, 232, 0, 1), "flipY swaps green and blue");
+    free(out);
+    free(ramp);
+
+    // A cliff that is very high compared to its distance hides half of the sky.
+    // It is on the right, so red loses the most.
+    float *cliff = new_floats(n, n);
+    for (int32_t i = 0; i < n * n; ++i) {
+        cliff[i] = i % n >= 20 ? 1000.0f : 0.0f;
+    }
+    o = sisb_default_options();
+    o.occlusionInAlpha = 1;
+    o.samples = 128;
+    o.directions = 64;
+    out = bake(cliff, n, n, &o);
+    uint32_t p = out[16 * n + 16];
+    expect(abs(channel(p, 3) - 128) <= 3, "a high cliff hides half of the sky");
+    expect(channel(p, 0) * 2 < channel(p, 1) && channel(p, 1) < 147 && channel(p, 1) == channel(p, 2), "a cliff on the right darkens red");
+    free(out);
+
+    o.shadow = 0.0f;
+    out = bake(cliff, n, n, &o);
+    expect(near_rgb(out[16 * n + 16], 147, 147, 147, 0), "shadow 0 has no shadows");
+    expect(abs(channel(out[16 * n + 16], 3) - 128) <= 3, "shadow 0 keeps the ambient occlusion");
+    free(out);
+    free(cliff);
+    free(flat);
+}
+
+static float
+height_at(const float *heights, int32_t n, float x, float y)
+{
+    int32_t ix = (int32_t)floorf(x), iy = (int32_t)floorf(y);
+    float fx = x - (float)ix, fy = y - (float)iy;
+    int32_t x0 = sisb__edge_index(ix, n, sisb_edge_wrap), x1 = sisb__edge_index(ix + 1, n, sisb_edge_wrap);
+    int32_t y0 = sisb__edge_index(iy, n, sisb_edge_wrap), y1 = sisb__edge_index(iy + 1, n, sisb_edge_wrap);
+    float top = heights[y0 * n + x0] * (1.0f - fx) + heights[y0 * n + x1] * fx;
+    float bottom = heights[y1 * n + x0] * (1.0f - fx) + heights[y1 * n + x1] * fx;
+    return top * (1.0f - fy) + bottom * fy;
+}
+
+// Casts rays evenly over the sphere from one pixel. Shares no code with the horizon search, only the definition of the output.
+static void
+ray_cast(const float *heights, int32_t n, float relief, int32_t px, int32_t py, float *result)
+{
+    static const float basis[3][3] = {
+        {0.8164966f, 0, 0.5773503f}, {-0.4082483f, 0.7071068f, 0.5773503f}, {-0.4082483f, -0.7071068f, 0.5773503f}};
+    float start = heights[py * n + px];
+    float gx = (height_at(heights, n, (float)px + 1, (float)py) - height_at(heights, n, (float)px - 1, (float)py)) * 0.5f * relief;
+    float gy = (height_at(heights, n, (float)px, (float)py + 1) - height_at(heights, n, (float)px, (float)py - 1)) * 0.5f * relief;
+    double open[4] = {0}, all[4] = {0};
+    int32_t steps = 48;
+    for (int32_t i = 0; i < steps * steps; ++i) {
+        float z = 2.0f * ((float)(i % steps) + 0.5f) / (float)steps - 1.0f;
+        float angle = 6.2831853f * ((float)(i / steps) + 0.5f) / (float)steps;
+        float across = sqrtf(1.0f - z * z);
+        float cx = cosf(angle), cy = sinf(angle);
+        float facing = z - (gx * cx + gy * cy) * across;
+        if (facing <= 0.0f) continue;
+
+        int visible = 1;
+        for (float d = 1.0f; visible && d < 256.0f; d += 0.5f) {
+            float ray = start * relief + d * z / across;
+            if (ray > relief) break; // Heights are 0 to 1, so nothing is above this
+            visible = height_at(heights, n, (float)px + cx * d, (float)py + cy * d) * relief <= ray;
+        }
+        for (int32_t c = 0; c < 4; ++c) {
+            float weight = facing;
+            if (c < 3) weight *= sisb__max((cx * basis[c][0] + cy * basis[c][1]) * across + z * basis[c][2], 0.0f);
+            all[c] += weight;
+            if (visible) open[c] += weight;
+        }
+    }
+    float length = sqrtf(1.0f + gx * gx + gy * gy);
+    for (int32_t c = 0; c < 4; ++c) {
+        float light = c < 3 ? sisb__max((basis[c][2] - gx * basis[c][0] - gy * basis[c][1]) / length, 0.0f) : 1.0f;
+        result[c] = all[c] > 0.0 ? (float)(255.0 * light * open[c] / all[c]) : 0.0f;
+    }
+}
+
+static void
+check_against_rays(void)
+{
+    enum { n = 64 };
+    float *smooth = make_noise(n, n, 4.0f);
+    float *blocks = new_floats(n, n);
+    for (int32_t y = 0; y < n; ++y) {
+        for (int32_t x = 0; x < n; ++x) {
+            blocks[y * n + x] = (x > 10 && x < 30 && y > 12 && y < 28) ? 1.0f : (x > 40 && y > 35 && x < 58 && y < 60) ? 0.5f : 0.0f;
+        }
+    }
+
+    // Limits are RMS and worst errors in 8 bit levels
+    struct { const char *name; const float *heights; float scale, rms, worst; int32_t directions, samples; } tests[] = {
+        {"smooth, defaults", smooth, 1.0f, 1.0f, 5.0f, 16, 16},
+        {"smooth and deep, defaults", smooth, 2.0f, 2.5f, 8.0f, 16, 16},
+        {"smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128},
+        {"blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128},
+    };
+    for (size_t t = 0; t < sizeof(tests) / sizeof(tests[0]); ++t) {
+        sisb_options o = sisb_default_options();
+        o.scale = tests[t].scale;
+        o.directions = tests[t].directions;
+        o.samples = tests[t].samples;
+        o.edge = sisb_edge_wrap;
+        o.occlusionInAlpha = 1;
+        uint32_t *out = bake(tests[t].heights, n, n, &o);
+        double sum = 0.0, worst = 0.0;
+        int32_t count = 0;
+        for (int32_t y = 1; y < n; y += 5) {
+            for (int32_t x = 2; x < n; x += 5) {
+                float expected[4];
+                ray_cast(tests[t].heights, n, o.scale * 8.0f, x, y, expected);
+                for (int32_t c = 0; c < 4; ++c) {
+                    double error = fabs(channel(out[y * n + x], c) - (double)expected[c]);
+                    sum += error * error;
+                    worst = sisb__max(worst, error);
+                    ++count;
+                }
+            }
+        }
+        double rms = sqrt(sum / count);
+        int ok = rms <= tests[t].rms && worst <= tests[t].worst;
+        printf("  %s ray cast, %s: rms %.2f, worst %.1f\n", ok ? "ok  " : "FAIL", tests[t].name, rms, worst);
+        failures += !ok;
+        free(out);
+    }
+    free(smooth);
+    free(blocks);
+}
+
+static int
+same_within(const uint32_t *a, const uint32_t *b, int32_t count, int32_t slack)
+{
+    for (int32_t i = 0; i < count; ++i) {
+        for (int32_t c = 0; c < 4; ++c) {
+            if (abs(channel(a[i], c) - channel(b[i], c)) > slack) return 0;
+        }
+    }
+    return 1;
+}
+
+static void
+check_wrap(void)
+{
+    // Moving a tiling height map must only move the output
+    int32_t w = 40, h = 27, sx = 13, sy = 9;
+    float *a = make_noise(w, h, 2.0f), *b = new_floats(w, h);
+    for (int32_t i = 0; i < w * h; ++i) {
+        b[(i / w + sy) % h * w + (i % w + sx) % w] = a[i];
+    }
+    sisb_options o = sisb_default_options();
+    o.edge = sisb_edge_wrap;
+    o.occlusionInAlpha = 1;
+    uint32_t *outA = bake(a, w, h, &o), *outB = bake(b, w, h, &o);
+    int ok = 1;
+    for (int32_t i = 0; i < w * h; ++i) {
+        ok = ok && same_within(&outA[i], &outB[(i / w + sy) % h * w + (i % w + sx) % w], 1, 1);
+    }
+    expect(ok, "wrapped output has no seam");
+    free(a);
+    free(b);
+    free(outA);
+    free(outB);
+}
+
+static void
+check_sizes(void)
+{
+    static const int32_t sizes[] = {1, 2, 3, 5, 7, 8, 9, 17, 33};
+    int32_t count = (int32_t)(sizeof(sizes) / sizeof(sizes[0]));
+    for (int32_t i = 0; i < count * count * 2; ++i) {
+        int32_t w = sizes[i % count], h = sizes[i / count % count];
+        sisb_options o = sisb_default_options();
+        o.edge = i >= count * count ? sisb_edge_wrap : sisb_edge_clamp;
+        o.occlusionInAlpha = 1;
+        o.directions = 7;
+        o.samples = 9;
+        float *heights = make_noise(w, h, 0.0f);
+        uint32_t *whole = bake(heights, w, h, &o);
+
+        // Rows baked in pieces match the whole image, and other rows stay as they were
+        uint32_t *rows = (uint32_t *)malloc((size_t)w * h * sizeof(uint32_t));
+        int32_t split = h / 2;
+        for (int32_t j = 0; j < w * h; ++j) rows[j] = 0x12345678u;
+        int ok = sisb_ssbump_rows_buffer(heights, rows, w, h, split, h - split, &o);
+        for (int32_t j = 0; j < split * w; ++j) ok = ok && rows[j] == 0x12345678u;
+        ok = ok && sisb_ssbump_rows_buffer(heights, rows, w, h, 0, split, &o) && same_within(whole, rows, w * h, 0);
+        expect(ok, "rows match the whole image");
+
+        o.blurRadius = 3.0f;
+        uint32_t *image = sisb_ssbump(whole, w, h, &o);
+        ok = image && sisb_ssbump_buffer(whole, whole, w, h, &o) && same_within(image, whole, w * h, 0);
+        expect(ok, "in place matches a new buffer");
+        test_free(image);
+        free(heights);
+        free(whole);
+        free(rows);
+    }
+}
+
+static void
+check_sources_and_blur(void)
+{
+    uint32_t pixel = 51u | 102u << 8 | 153u << 16 | 204u << 24;
+    float v;
+    expect(sisb_height_map_buffer(&pixel, &v, 1, 1, sisb_height_luminance) && fabsf(v - 0.372f) < 1e-5f, "luminance heights");
+    expect(sisb_height_map_buffer(&pixel, &v, 1, 1, sisb_height_red) && fabsf(v - 0.2f) < 1e-6f, "red heights");
+    expect(sisb_height_map_buffer(&pixel, &v, 1, 1, sisb_height_alpha) && fabsf(v - 0.8f) < 1e-6f, "alpha heights");
+
+    // A blurred dot keeps its sum and its center, and its spread matches the radius
+    int32_t n = 65;
+    float *dot = new_floats(n, n);
+    dot[32 * n + 32] = 1.0f;
+    expect(sisb_blur_height_map(dot, NULL, n, n, 5.0f, sisb_edge_clamp), "blur runs");
+    double sum = 0.0, mean = 0.0, variance = 0.0;
+    for (int32_t i = 0; i < n * n; ++i) {
+        sum += dot[i];
+        mean += dot[i] * (i % n - 32);
+        variance += dot[i] * (i % n - 32) * (i % n - 32);
+    }
+    expect(fabs(sum - 1.0) < 1e-3 && fabs(mean) < 1e-3 && fabs(sqrt(variance) - 5.0) < 0.3, "blur is a centered gaussian");
+    free(dot);
+}
+
+#if SISB_USE_SIMD
+static int
+close_floats(const float *a, const float *b, int32_t count, float slack)
+{
+    for (int32_t i = 0; i < count; ++i) {
+        if (!(fabsf(a[i] - b[i]) <= slack * (1.0f + fabsf(a[i])))) return 0;
+    }
+    return 1;
+}
+
+static float *
+copy_floats(const float *in, int32_t count)
+{
+    float *out = new_floats(count, 1);
+    memcpy(out, in, (size_t)count * sizeof(float));
+    return out;
+}
+
+// Runs each row function next to its scalar version, on slopes from nearly flat to the steepest allowed.
+static void
+check_simd(void)
+{
+    static const float steepness[] = {0.01f, 1.0f, 30.0f, 2.0f * SISB__MAX_SLOPE};
+    for (int32_t count = 1; count <= 3 * SISB__SIMD_WIDTH + 1; ++count) {
+        for (int32_t k = 0; k < 4; ++k) {
+            // The samples read one pixel past "count"
+            float *noise = make_noise(count + 1, 5, 0.0f);
+            for (int32_t i = 0; i < (count + 1) * 5; ++i) {
+                noise[i] = (noise[i] * 2.0f - 1.0f) * steepness[k];
+            }
+            float *slopeX = copy_floats(noise, count), *slopeY = copy_floats(noise + count + 1, count);
+            float *center = copy_floats(noise + 2 * (count + 1), count);
+            float *row0 = copy_floats(noise + 3 * (count + 1), count + 1), *row1 = copy_floats(noise + 4 * (count + 1), count + 1);
+            float *horizonA = copy_floats(slopeY, count), *horizonB = copy_floats(slopeY, count);
+            float *surfaceA = new_floats(count, 1), *surfaceB = new_floats(count, 1);
+
+            sisb__sample sample = {row0, row1, 0.1f, 0.2f, 0.3f, 0.4f};
+            sisb__raise_row(&sample, center, horizonA, 0, count, 0.9f);
+            sisb__raise_row_simd(&sample, center, horizonB, 0, count, 0.9f);
+            expect(close_floats(horizonA, horizonB, count, 1e-5f), "SIMD raise row");
+
+            sisb__surface_row(slopeX, slopeY, surfaceA, horizonA, 0, count, 0.6f, -0.8f);
+            sisb__surface_row_simd(slopeX, slopeY, surfaceB, horizonB, 0, count, 0.6f, -0.8f);
+            expect(close_floats(surfaceA, surfaceB, count, 1e-5f) && close_floats(horizonA, horizonB, count, 1e-5f), "SIMD surface row");
+
+            for (int32_t light = 0; light < 4; ++light) {
+                float *openA = copy_floats(center, count), *openB = copy_floats(center, count);
+                float *allA = copy_floats(center, count), *allB = copy_floats(center, count);
+                // The same input for both, so that this only measures the light
+                if (light < 3) {
+                    float across = 0.7f * (float)(light - 1);
+                    sisb__light_row(surfaceA, horizonA, openA, allA, 0, count, across, 0.57735f);
+                    sisb__light_row_simd(surfaceA, horizonA, openB, allB, 0, count, across, 0.57735f);
+                } else {
+                    sisb__ambient_row(surfaceA, horizonA, openA, allA, 0, count);
+                    sisb__ambient_row_simd(surfaceA, horizonA, openB, allB, 0, count);
+                }
+                // Terms cancel out on steep surfaces, so the error grows with the slope
+                float slack = 1e-5f * sisb__max(1.0f, sisb__min(steepness[k], SISB__MAX_SLOPE) * 0.1f);
+                expect(close_floats(openA, openB, count, slack) && close_floats(allA, allB, count, slack),
+                       light < 3 ? "SIMD light row" : "SIMD ambient row");
+                free(openA); free(openB); free(allA); free(allB);
+            }
+            free(noise); free(slopeX); free(slopeY); free(center); free(row0); free(row1);
+            free(horizonA); free(horizonB); free(surfaceA); free(surfaceB);
+        }
+    }
+}
+#endif
+
+static void
+check_angle(void)
+{
+    float worst = 0.0f;
+    for (int32_t i = -2000; i <= 2000; ++i) {
+        float slope = sinhf((float)i * 0.005f);
+        worst = sisb__max(worst, fabsf(sisb__angle_from_up(slope) - atan2f(1.0f, slope)));
+    }
+    expect(worst < 1e-6f, "angle polynomial");
+}
+
+static void
+check_failures(void)
+{
+    float heights[4] = {0, 1, 0, 1};
+    uint32_t in[4] = {0}, out[4];
+    sisb_options good = sisb_default_options(), o;
+    expect(!sisb_ssbump_from_heights_buffer(heights, out, 0, 2, NULL) && !sisb_ssbump(in, 2, -1, NULL), "bad sizes fail");
+    o = good; o.directions = 0;
+    expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "0 directions fail");
+    o = good; o.samples = 0;
+    expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "0 samples fail");
+    o = good; o.maxDistance = 0;
+    expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "0 distance fails");
+    expect(!sisb_ssbump_rows_buffer(heights, out, 2, 2, 1, 2, NULL) && !sisb_ssbump_rows_buffer(heights, out, 2, 2, -1, 1, NULL),
+           "rows outside the image fail");
+    expect(sisb_ssbump_rows_buffer(heights, out, 2, 2, 2, 0, NULL), "no rows is fine");
+
+    // Extreme values must stay finite. The sanitizers catch bad float to int conversions.
+    o = good;
+    o.occlusionInAlpha = 1;
+    o.maxDistance = INT32_MAX;
+    o.samples = 40;
+    static const float scales[] = {0.0f, -1.0f, 1e-30f, 1e10f, 1e38f, -1e38f};
+    for (int32_t i = 0; i < 6; ++i) {
+        o.scale = scales[i];
+        o.edge = i & 1 ? sisb_edge_wrap : sisb_edge_clamp;
+        expect(sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "extreme scale");
+    }
+    float bad[4] = {NAN, INFINITY, -INFINITY, 0};
+    expect(sisb_ssbump_from_heights_buffer(bad, out, 2, 2, &good), "NaN and infinity");
+
+    // Fail each allocation in turn
+    o = good;
+    o.blurRadius = 1.0f;
+    allocsMade = 0;
+    uint32_t *result = sisb_ssbump(in, 2, 2, &o);
+    test_free(result);
+    int32_t total = allocsMade;
+    for (int32_t i = 0; i < total; ++i) {
+        allocsUntilFailure = i;
+        expect(!sisb_ssbump(in, 2, 2, &o), "failed allocation returns NULL");
+    }
+    allocsUntilFailure = -1;
+    expect(total >= 4 && allocsLive == 0, "no leaks");
+}
+
+int
+main(void)
+{
+    check_known_values();
+    check_against_rays();
+    check_wrap();
+    check_sizes();
+    check_sources_and_blur();
+    check_angle();
+#if SISB_USE_SIMD
+    check_simd();
+#endif
+    check_failures();
+
+#if SISB_USE_SIMD
+    printf("%s, SIMD width %d, %d bit\n", failures ? "FAILED" : "passed", SISB__SIMD_WIDTH, (int)sizeof(void *) * 8);
+#else
+    printf("%s, scalar, %d bit\n", failures ? "FAILED" : "passed", (int)sizeof(void *) * 8);
+#endif
+    return failures > 0;
+}
