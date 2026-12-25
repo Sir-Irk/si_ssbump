@@ -32,6 +32,7 @@
  *
  *
  * Changelog:
+ *     1.3 Added occlusionInColors to bake ambient occlusion into red, green and blue, and occlusionMap to use your own.
  *     1.2 Added occlusionStrength, occlusionRadius, occlusionDirections and occlusionSamples to control the ambient occlusion.
  *     1.1 Added the shadowMode option, which can match the shadows of Valve's height2ssbump.
  *     1.0 First public version.
@@ -43,7 +44,7 @@
 
 // From 1.0, a new major version can break existing code and a new minor version only adds to it.
 #define SISB_VERSION_MAJOR 1
-#define SISB_VERSION_MINOR 2
+#define SISB_VERSION_MINOR 3
 
 #include <math.h>
 #include <stdint.h>
@@ -97,11 +98,19 @@ typedef struct
     int flipY;                       // Default 0, where green is light from the bottom left. Non-zero swaps green and blue
     sisb_shadow_mode shadowMode;     // Default sisb_shadow_diffuse. How much light the blocked part of the sky takes away
 
-    // These only change the ambient occlusion in alpha, so they do nothing without occlusionInAlpha
+    // These only change the ambient occlusion, so they do nothing without occlusionInAlpha or occlusionInColors
     float occlusionStrength;     // Default 1. 0 is no occlusion, and above 1 makes it darker. Open areas always stay white
     int32_t occlusionRadius;     // Default 0, which uses maxDistance. How far away in pixels occlusion fades out completely
     int32_t occlusionDirections; // Default 0, which uses directions. Directions to search around each pixel
     int32_t occlusionSamples;    // Default 0, which uses samples. Heights to check along each direction
+
+    // Default 0. Non-zero multiplies red, green and blue by the ambient occlusion, for shaders that do not read it from alpha.
+    // The shadows already block some of the same light, so low areas get darkened twice. Lower "shadow" if that is too dark.
+    int occlusionInColors;
+
+    // Default NULL, which finds the ambient occlusion from the heights. Otherwise w * h floats of your own to use instead, from
+    // 0 for none of the light to 1 for all of it. Only occlusionStrength changes it. sisb_height_map_buffer converts 8 bit images
+    const float *occlusionMap;
 } sisb_options;
 
 SISB_DEF sisb_options
@@ -273,6 +282,8 @@ sisb_default_options(void)
     result.occlusionRadius = 0;
     result.occlusionDirections = 0;
     result.occlusionSamples = 0;
+    result.occlusionInColors = 0;
+    result.occlusionMap = NULL;
     return result;
 }
 
@@ -935,7 +946,8 @@ sisb_ssbump_rows_buffer(const float *heights,
     int32_t maxSamples = sisb__min(options->samples, maxDistance);
     float shadow = sisb__min(sisb__max(options->shadow, 0.0f), 1.0f);
     int needsLight = shadow > 0.0f;
-    int needsAmbient = options->occlusionInAlpha != 0;
+    int needsOcclusion = options->occlusionInAlpha || options->occlusionInColors;
+    int needsAmbient = needsOcclusion && !options->occlusionMap;
     int valveMode = options->shadowMode == sisb_shadow_valve;
 
     // Ambient occlusion can use its own search. When it is the same as the one for the shadows, both share one pass.
@@ -1068,6 +1080,20 @@ sisb_ssbump_rows_buffer(const float *heights,
 
         uint32_t *outRow = out + (size_t)y * w;
         for (int32_t x = 0; x < w; ++x) {
+            float occlusion = 1.0f;
+            if (needsOcclusion) {
+                size_t i = (size_t)w * 3 + x;
+                if (options->occlusionMap) {
+                    occlusion = options->occlusionMap[(size_t)y * w + x];
+                } else if (all[i] > 0.0f) {
+                    occlusion = open[i] / all[i];
+                }
+                occlusion = sisb__min(sisb__max(occlusion, 0.0f), 1.0f);
+                if (occlusionStrength != 1.0f) {
+                    occlusion = powf(occlusion, occlusionStrength);
+                }
+            }
+
             float invLength = 1.0f / sqrtf(1.0f + slopeX[x] * slopeX[x] + slopeY[x] * slopeY[x]);
             uint32_t bytes[3];
             for (int32_t c = 0; c < 3; ++c) {
@@ -1078,18 +1104,13 @@ sisb_ssbump_rows_buffer(const float *heights,
                     float visible = all[i] > 0.0f ? sisb__min(open[i] / all[i], 1.0f) : 1.0f;
                     light *= 1.0f + shadow * (visible - 1.0f);
                 }
+                if (options->occlusionInColors) {
+                    light *= occlusion;
+                }
                 bytes[c] = sisb__to_byte(light * options->brightness);
             }
 
-            uint32_t alpha = 255u;
-            if (needsAmbient) {
-                size_t i = (size_t)w * 3 + x;
-                float visible = all[i] > 0.0f ? open[i] / all[i] : 1.0f;
-                if (occlusionStrength != 1.0f) {
-                    visible = powf(sisb__min(sisb__max(visible, 0.0f), 1.0f), occlusionStrength);
-                }
-                alpha = sisb__to_byte(visible);
-            }
+            uint32_t alpha = options->occlusionInAlpha ? sisb__to_byte(occlusion) : 255u;
             outRow[x] = bytes[0] | bytes[green] << 8 | bytes[blue] << 16 | alpha << 24;
         }
     }

@@ -46,8 +46,16 @@ Always start from `sisb_default_options()` and change what you need. A zeroed st
 | `occlusionRadius` | `0` | Occlusion gets weaker with distance and is gone this many pixels away. 0 uses `maxDistance`, without the fade |
 | `occlusionDirections` | `0` | Directions to search for ambient occlusion around each pixel. 0 uses `directions` |
 | `occlusionSamples` | `0` | Heights to check along each of those directions. 0 uses `samples` |
+| `occlusionInColors` | `0` | Set to 1 to multiply red, green and blue by the ambient occlusion, for shaders that do not read it from alpha |
+| `occlusionMap` | `NULL` | Your own ambient occlusion, as `w * h` floats from 0 for none of the light to 1 for all of it. `NULL` finds it from the heights |
 
-The `occlusion` options only change the ambient occlusion in alpha, never red, green and blue. They do nothing unless `occlusionInAlpha` is set. Setting any of the last three makes baking slower, because ambient occlusion then needs a search of its own. The radius costs the most.
+The `occlusion` options do nothing unless `occlusionInAlpha` or `occlusionInColors` is set. Red, green and blue only change with `occlusionInColors`.
+
+Setting `occlusionRadius`, `occlusionDirections` or `occlusionSamples` makes baking slower, because ambient occlusion then needs a search of its own. The radius costs the most. With an `occlusionMap` there is no search, so these three do nothing. `occlusionStrength` still works.
+
+The shadows in red, green and blue already block some of the same light as ambient occlusion, so `occlusionInColors` darkens low areas twice. If that is too dark, lower `shadow` or `occlusionStrength`. With `shadow` at 0, the colors are the light of a normal map times the ambient occlusion, and nothing counts twice. With both `occlusionInColors` and `occlusionInAlpha`, do not multiply by alpha in your shader as well.
+
+`sisb_height_map_buffer` also converts an 8 bit ambient occlusion map to floats. Use `sisb_height_red`, which works for grey images and for packed textures with ambient occlusion in red.
 
 ## Defines
 
