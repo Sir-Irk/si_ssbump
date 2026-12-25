@@ -37,6 +37,10 @@ jobs:
               .\test.exe || exit /b 1
             )
           )
+          cl /nologo /O2 /W3 tools\ssbump.c /Fe:ssbump.exe || exit /b 1
+      - name: Test the command line tool
+        shell: bash
+        run: sh tests/tool.sh ./ssbump.exe
 
   linux:
     name: GCC and Clang
@@ -60,6 +64,13 @@ jobs:
             echo "--- gcc $flags"
             gcc -std=c99 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all $flags tests/test.c -o test -lm
             ./test
+          done
+      - name: Build and test the command line tool, also with the sanitizers
+        run: |
+          for cc in "gcc -O2" "clang -O2" "gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"; do
+            echo "--- $cc"
+            $cc -std=c99 -Wall -Wextra tools/ssbump.c -o ssbump -lm
+            sh tests/tool.sh ./ssbump
           done
       - name: Build and run for 32 bit x86
         run: |

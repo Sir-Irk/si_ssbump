@@ -13,6 +13,7 @@ Features:
  - No random rays, so no noise
  - A mode that matches the shadows of Valve's `height2ssbump`
  - SSE2 and AVX2 code paths, with a scalar fallback for other CPUs
+ - A command line tool, to bake images without writing code
  - Can bake rows separately, to split the work over your own threads
 
 The output has the same channel order and brightness as Valve's `height2ssbump`. See [Matching Valve's height2ssbump](#matching-valves-height2ssbump).
@@ -41,6 +42,31 @@ int main()
 ```
 
 Functions ending in `_buffer` write to a buffer that you pass in. Functions that return a buffer allocate it, and you free it. [API.md](API.md) lists all of the functions and options.
+
+### Command line tool
+
+`tools/ssbump.c` bakes image files without writing any code:
+
+```
+ssbump wall.png --scale 2 --wrap --ao
+```
+
+This writes `wall-ssbump.tga`. Use `-o` to pick the name, as `.tga` or `.png`. You can pass several height maps at once.
+
+It reads PNG, TGA, JPG, BMP, PSD, HDR and more. 16 bit PNGs keep their full precision, which avoids steps on smooth slopes. `ssbump --help` lists all of the options.
+
+For height maps made for Valve's `height2ssbump`, `--valve` takes the same bumpscale and uses the settings from [Matching Valve's height2ssbump](#matching-valves-height2ssbump):
+
+```
+ssbump wall.tga --valve 8
+```
+
+Build it with any C compiler. It needs no other libraries:
+
+```
+cc -O2 tools/ssbump.c -o ssbump -lm
+cl /O2 tools\ssbump.c
+```
 
 ### What the channels mean
 
@@ -98,4 +124,4 @@ Compile with optimizations. SSE2 is used by default on x86. AVX2 (`-mavx2`, or `
 
 ### License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The command line tool includes [stb_image](https://github.com/nothings/stb) by Sean Barrett and others, which is MIT or public domain.
