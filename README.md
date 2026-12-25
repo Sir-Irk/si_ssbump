@@ -39,7 +39,7 @@ int main()
 }
 ```
 
-Functions ending in `_buffer` write to a buffer that you pass in. Functions that return a buffer allocate it, and you free it. All functions and options are described at the top of `si_ssbump.h`.
+Functions ending in `_buffer` write to a buffer that you pass in. Functions that return a buffer allocate it, and you free it. [API.md](API.md) lists all of the functions and options.
 
 ### What the channels mean
 
