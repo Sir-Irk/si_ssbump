@@ -14,7 +14,7 @@ Features:
  - SSE2 and AVX2 code paths, with a scalar fallback for other CPUs
  - Can bake rows separately, to split the work over your own threads
 
-This is the development repo. The library follows the published conventions of Valve's Source engine, but its output has not been compared with Valve's tools yet.
+The library follows the published conventions of Valve's Source engine, but its output has not been compared with Valve's tools yet.
 
 ### Basic Usage:
 
