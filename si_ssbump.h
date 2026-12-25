@@ -30,8 +30,6 @@
  *     #define SISB_USE_SIMD 0 to only use scalar code
  *     #define SISB_MALLOC(size) and SISB_FREE(ptr) to replace malloc and free
  *
- * Changelog:
- *     0.1 First version. Anything can still change before 1.0.
  *
  ***************************************************************************/
 
@@ -39,8 +37,8 @@
 #define SI_SSBUMP_H
 
 // From 1.0, a new major version can break existing code and a new minor version only adds to it.
-#define SISB_VERSION_MAJOR 0
-#define SISB_VERSION_MINOR 1
+#define SISB_VERSION_MAJOR 1
+#define SISB_VERSION_MINOR 0
 
 #include <math.h>
 #include <stdint.h>
