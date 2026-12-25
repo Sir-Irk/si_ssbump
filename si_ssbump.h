@@ -31,6 +31,10 @@
  *     #define SISB_MALLOC(size) and SISB_FREE(ptr) to replace malloc and free
  *
  *
+ * Changelog:
+ *     1.1 Added the shadowMode option, which can match the shadows of Valve's height2ssbump.
+ *     1.0 First public version.
+ *
  ***************************************************************************/
 
 #ifndef SI_SSBUMP_H
@@ -38,7 +42,7 @@
 
 // From 1.0, a new major version can break existing code and a new minor version only adds to it.
 #define SISB_VERSION_MAJOR 1
-#define SISB_VERSION_MINOR 0
+#define SISB_VERSION_MINOR 1
 
 #include <math.h>
 #include <stdint.h>
@@ -70,6 +74,12 @@ typedef enum
     sisb_edge_wrap,  // Continue from the opposite side, for tiling textures. Shadows cross the border too
 } sisb_edge_mode;
 
+typedef enum
+{
+    sisb_shadow_diffuse, // Light from low angles counts less, like on a real matte surface
+    sisb_shadow_valve,   // Light from every angle counts the same, like Valve's height2ssbump. Darker and wider shadows
+} sisb_shadow_mode;
+
 // Always start from sisb_default_options(). A zeroed struct is not valid.
 typedef struct
 {
@@ -84,6 +94,7 @@ typedef struct
     sisb_edge_mode edge;             // Default sisb_edge_clamp. What lies past the border
     int occlusionInAlpha;            // Default 0, where alpha is 255. Non-zero writes ambient occlusion to alpha
     int flipY;                       // Default 0, where green is light from the bottom left. Non-zero swaps green and blue
+    sisb_shadow_mode shadowMode;     // Default sisb_shadow_diffuse. How much light the blocked part of the sky takes away
 } sisb_options;
 
 SISB_DEF sisb_options
@@ -198,6 +209,7 @@ extern "C" {
 #define SISB__TWO_PI 6.28318530717958647692
 #define SISB__MAX_SLOPE 10000.0f     // Keeps the float math finite for extreme heights
 #define SISB__MAX_DISTANCE (1 << 20) // Keeps pixel offsets well inside an int32_t
+#define SISB__VALVE_LIFT 0.5f        // How far above the surface sisb_shadow_valve looks from, in pixels. Fits Valve's output best
 
 // Directions of the light for red, green and blue. They are at right angles to each other.
 static const float sisb__basis[3][3] = {
@@ -216,7 +228,8 @@ static int
 sisb__valid_options(const sisb_options *options)
 {
     return options->directions > 0 && options->samples > 0 && options->maxDistance > 0 &&
-           (options->edge == sisb_edge_clamp || options->edge == sisb_edge_wrap);
+           (options->edge == sisb_edge_clamp || options->edge == sisb_edge_wrap) &&
+           (options->shadowMode == sisb_shadow_diffuse || options->shadowMode == sisb_shadow_valve);
 }
 
 static int32_t
@@ -247,6 +260,7 @@ sisb_default_options(void)
     result.edge = sisb_edge_clamp;
     result.occlusionInAlpha = 0;
     result.flipY = 0;
+    result.shadowMode = sisb_shadow_diffuse;
     return result;
 }
 
@@ -438,23 +452,36 @@ typedef struct
     float w00, w10, w01, w11;
 } sisb__sample;
 
-// Raises "horizon" to the slope from each height in "center" to the sampled height, for the pixels from "xs" to "xe"
+// Raises "horizon" to the slope from each height in "center" to the sampled height, for the pixels from "xs" to "xe".
+// "lift" lowers the slopes, for looking from a little above the surface.
 static void
-sisb__raise_row(const sisb__sample *sample, const float *center, float *horizon, int32_t xs, int32_t xe, float slopeScale)
+sisb__raise_row(const sisb__sample *sample,
+                const float *center,
+                float *horizon,
+                int32_t xs,
+                int32_t xe,
+                float slopeScale,
+                float lift)
 {
     const float *a = sample->row0;
     const float *b = sample->row1;
     for (int32_t x = xs; x < xe; ++x) {
         float top = a[x] * sample->w00 + a[x + 1] * sample->w10;
         float bottom = b[x] * sample->w01 + b[x + 1] * sample->w11;
-        float slope = (top + bottom) - center[x] * slopeScale;
+        float slope = (top + bottom) - center[x] * slopeScale - lift;
         horizon[x] = sisb__max(slope, horizon[x]);
     }
 }
 
 #if SISB_USE_SIMD
 static void
-sisb__raise_row_simd(const sisb__sample *sample, const float *center, float *horizon, int32_t xs, int32_t xe, float slopeScale)
+sisb__raise_row_simd(const sisb__sample *sample,
+                     const float *center,
+                     float *horizon,
+                     int32_t xs,
+                     int32_t xe,
+                     float slopeScale,
+                     float lift)
 {
     const float *a = sample->row0;
     const float *b = sample->row1;
@@ -463,6 +490,7 @@ sisb__raise_row_simd(const sisb__sample *sample, const float *center, float *hor
     sisb__simd_float w01 = sisb__simd_set1_ps(sample->w01);
     sisb__simd_float w11 = sisb__simd_set1_ps(sample->w11);
     sisb__simd_float scale = sisb__simd_set1_ps(slopeScale);
+    sisb__simd_float lower = sisb__simd_set1_ps(lift);
 
     int32_t x = xs;
     for (; x <= xe - SISB__SIMD_WIDTH; x += SISB__SIMD_WIDTH) {
@@ -471,10 +499,10 @@ sisb__raise_row_simd(const sisb__sample *sample, const float *center, float *hor
         sisb__simd_float bottom = sisb__simd_add_ps(sisb__simd_mul_ps(sisb__simd_loadu_ps(b + x), w01),
                                                     sisb__simd_mul_ps(sisb__simd_loadu_ps(b + x + 1), w11));
         sisb__simd_float start = sisb__simd_mul_ps(sisb__simd_loadu_ps(center + x), scale);
-        sisb__simd_float slope = sisb__simd_sub_ps(sisb__simd_add_ps(top, bottom), start);
+        sisb__simd_float slope = sisb__simd_sub_ps(sisb__simd_sub_ps(sisb__simd_add_ps(top, bottom), start), lower);
         sisb__simd_storeu_ps(horizon + x, sisb__simd_max_ps(slope, sisb__simd_loadu_ps(horizon + x)));
     }
-    sisb__raise_row(sample, center, horizon, x, xe, slopeScale);
+    sisb__raise_row(sample, center, horizon, x, xe, slopeScale, lift);
 }
 #endif
 
@@ -488,6 +516,7 @@ sisb__raise_horizon(const float *heights,
                     float dx,
                     float dy,
                     float slopeScale,
+                    float lift,
                     sisb_edge_mode edge)
 {
     float floorX = floorf(dx);
@@ -515,9 +544,9 @@ sisb__raise_horizon(const float *heights,
         sample.row0 = row0 + ix;
         sample.row1 = row1 + ix;
 #if SISB_USE_SIMD
-        sisb__raise_row_simd(&sample, center, horizon, xs, xe, slopeScale);
+        sisb__raise_row_simd(&sample, center, horizon, xs, xe, slopeScale, lift);
 #else
-        sisb__raise_row(&sample, center, horizon, xs, xe, slopeScale);
+        sisb__raise_row(&sample, center, horizon, xs, xe, slopeScale, lift);
 #endif
     }
 
@@ -532,8 +561,33 @@ sisb__raise_horizon(const float *heights,
         int32_t x1 = sisb__edge_index(x + ix + 1, w, edge);
         float top = row0[x0] * sample.w00 + row0[x1] * sample.w10;
         float bottom = row1[x0] * sample.w01 + row1[x1] * sample.w11;
-        float slope = (top + bottom) - center[x] * slopeScale;
+        float slope = (top + bottom) - center[x] * slopeScale - lift;
         horizon[x] = sisb__max(slope, horizon[x]);
+    }
+}
+
+// Fills "horizon" with the slope up to the highest thing in the direction (dirX, dirY), for each pixel in row "y"
+static void
+sisb__find_horizon(const float *heights,
+                   float *horizon,
+                   int32_t w,
+                   int32_t h,
+                   int32_t y,
+                   float dirX,
+                   float dirY,
+                   const float *distances,
+                   int32_t distanceCount,
+                   float relief,
+                   float lift,
+                   sisb_edge_mode edge)
+{
+    for (int32_t x = 0; x < w; ++x) {
+        horizon[x] = -SISB__MAX_SLOPE;
+    }
+    for (int32_t i = 0; i < distanceCount; ++i) {
+        float distance = distances[i];
+        sisb__raise_horizon(
+            heights, horizon, w, h, y, dirX * distance, dirY * distance, relief / distance, lift / distance, edge);
     }
 }
 
@@ -597,6 +651,21 @@ sisb__light_row(const float *surface, const float *horizon, float *open, float *
     for (int32_t x = xs; x < xe; ++x) {
         open[x] += sisb__sky_light(across, up, surface[x], sisb__max(horizon[x], lowest));
         all[x] += sisb__sky_light(across, up, surface[x], sisb__max(surface[x], lowest));
+    }
+}
+
+// Like sisb__light_row, but without the facing(v) factor. That is the integral of light(v) * cos(v), which is "up" times
+// sisb__sky_ambient for a surface with a slope of -across / up. Valve's tool only counts light from above the horizontal,
+// even on a tilted surface, so "all" is the same for every pixel.
+static void
+sisb__even_light_row(const float *horizon, float *open, float *all, int32_t xs, int32_t xe, float across, float up)
+{
+    float lowest = -across / up;
+    float start = sisb__max(lowest, 0.0f);
+    float allLight = up * sisb__sky_ambient(lowest, start);
+    for (int32_t x = xs; x < xe; ++x) {
+        open[x] += up * sisb__sky_ambient(lowest, sisb__clamp_slope(sisb__max(horizon[x], start)));
+        all[x] += allLight;
     }
 }
 
@@ -719,6 +788,25 @@ sisb__light_row_simd(const float *surface, const float *horizon, float *open, fl
 }
 
 static void
+sisb__even_light_row_simd(const float *horizon, float *open, float *all, int32_t xs, int32_t xe, float across, float up)
+{
+    float lowestSlope = -across / up;
+    float startSlope = sisb__max(lowestSlope, 0.0f);
+    sisb__simd_float u = sisb__simd_set1_ps(up);
+    sisb__simd_float lowest = sisb__simd_set1_ps(lowestSlope);
+    sisb__simd_float start = sisb__simd_set1_ps(startSlope);
+    sisb__simd_float allLight = sisb__simd_set1_ps(up * sisb__sky_ambient(lowestSlope, startSlope));
+    int32_t x = xs;
+    for (; x <= xe - SISB__SIMD_WIDTH; x += SISB__SIMD_WIDTH) {
+        sisb__simd_float top = sisb__clamp_slope_simd(sisb__simd_max_ps(sisb__simd_loadu_ps(horizon + x), start));
+        sisb__simd_float openLight = sisb__simd_mul_ps(u, sisb__sky_ambient_simd(lowest, top));
+        sisb__simd_storeu_ps(open + x, sisb__simd_add_ps(sisb__simd_loadu_ps(open + x), openLight));
+        sisb__simd_storeu_ps(all + x, sisb__simd_add_ps(sisb__simd_loadu_ps(all + x), allLight));
+    }
+    sisb__even_light_row(horizon, open, all, x, xe, across, up);
+}
+
+static void
 sisb__ambient_row_simd(const float *surface, const float *horizon, float *open, float *all, int32_t xs, int32_t xe)
 {
     int32_t x = xs;
@@ -763,6 +851,7 @@ sisb_ssbump_rows_buffer(const float *heights,
     float shadow = sisb__min(sisb__max(options->shadow, 0.0f), 1.0f);
     int needsLight = shadow > 0.0f;
     int needsAmbient = options->occlusionInAlpha != 0;
+    int valveMode = options->shadowMode == sisb_shadow_valve;
 
     // One block of memory for a row of each of these, then the distances. "open" is the light from the sky that nothing blocks,
     // and "all" is what it would be with only the surface itself in the way. Index 3 is for ambient occlusion.
@@ -805,21 +894,31 @@ sisb_ssbump_rows_buffer(const float *heights,
             float dirX = (float)cos(angle);
             float dirY = (float)sin(angle);
 
-            for (int32_t x = 0; x < w; ++x) {
-                horizon[x] = -SISB__MAX_SLOPE;
-            }
-            for (int32_t i = 0; i < distanceCount; ++i) {
-                float distance = distances[i];
-                sisb__raise_horizon(
-                    heights, horizon, w, h, y, dirX * distance, dirY * distance, relief / distance, options->edge);
+            if (needsLight && valveMode) {
+                sisb__find_horizon(
+                    heights, horizon, w, h, y, dirX, dirY, distances, distanceCount, relief, SISB__VALVE_LIFT, options->edge);
+                for (int32_t c = 0; c < 3; ++c) {
+                    float across = dirX * sisb__basis[c][0] + dirY * sisb__basis[c][1];
+                    float *openRow = open + (size_t)w * c;
+                    float *allRow = all + (size_t)w * c;
+#if SISB_USE_SIMD
+                    sisb__even_light_row_simd(horizon, openRow, allRow, 0, w, across, sisb__basis[c][2]);
+#else
+                    sisb__even_light_row(horizon, openRow, allRow, 0, w, across, sisb__basis[c][2]);
+#endif
+                }
+                if (!needsAmbient) {
+                    continue;
+                }
             }
 
+            sisb__find_horizon(heights, horizon, w, h, y, dirX, dirY, distances, distanceCount, relief, 0.0f, options->edge);
 #if SISB_USE_SIMD
             sisb__surface_row_simd(slopeX, slopeY, surface, horizon, 0, w, dirX, dirY);
 #else
             sisb__surface_row(slopeX, slopeY, surface, horizon, 0, w, dirX, dirY);
 #endif
-            for (int32_t c = 0; needsLight && c < 3; ++c) {
+            for (int32_t c = 0; needsLight && !valveMode && c < 3; ++c) {
                 float across = dirX * sisb__basis[c][0] + dirY * sisb__basis[c][1];
                 float *openRow = open + (size_t)w * c;
                 float *allRow = all + (size_t)w * c;
