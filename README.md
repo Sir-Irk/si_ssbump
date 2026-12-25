@@ -1,0 +1,87 @@
+# si_ssbump
+
+A single header library that bakes self-shadowing bump maps (SSBUMP) from height maps, on the CPU.
+
+An SSBUMP does the job of a normal map, but nearby heights also cast soft shadows on each other. The shadows are baked in, so they cost nothing extra to render.
+
+[Valve's white paper by Chris Green](https://cdn.akamai.steamstatic.com/apps/valve/2007/SIGGRAPH2007_EfficientSelfShadowedRadiosityNormalMapping.pdf)
+
+Features:
+ - Heights from an 8 bit image, or float heights for 16 bit and float height maps
+ - Ambient occlusion in the alpha channel
+ - Wrap-around edges for textures that tile
+ - No random rays, so no noise
+ - SSE2 and AVX2 code paths, with a scalar fallback for other CPUs
+ - Can bake rows separately, to split the work over your own threads
+
+This is the development repo. The library follows the published conventions of Valve's Source engine, but its output has not been compared with Valve's tools yet.
+
+### Basic Usage:
+
+```C
+#define SI_SSBUMP_IMPLEMENTATION
+#include "si_ssbump.h"
+
+int main()
+{
+    uint32_t *image = //...load pixels from a height map;
+
+    sisb_options options = sisb_default_options();
+    options.scale = 2.0f;
+    options.edge = sisb_edge_wrap; // The texture tiles
+    options.occlusionInAlpha = 1;
+    uint32_t *ssbump = sisb_ssbump(image, imageWidth, imageHeight, &options);
+
+    //... write the SSBUMP to a file
+
+    free(ssbump);
+    return 0;
+}
+```
+
+Functions ending in `_buffer` write to a buffer that you pass in. Functions that return a buffer allocate it, and you free it. All functions and options are described at the top of `si_ssbump.h`.
+
+### What the channels mean
+
+| Channel | Light from |
+| --- | --- |
+| Red | the right |
+| Green | the bottom left |
+| Blue | the top left |
+| Alpha | 255, or ambient occlusion |
+
+A flat surface with nothing around it is 147 in red, green and blue. If your shader adds up three lightmaps directly, set `brightness` to 0.57735 so that flat surfaces keep their brightness.
+
+### Lighting with an SSBUMP
+
+![The same rocks lit like a normal map and with an SSBUMP](examples/lighting.jpg)
+
+A flashlight shines across the rocks from the bottom right. Left: lit like a normal map. Right: lit with the SSBUMP and its ambient occlusion, so the rocks cast shadows on the ground.
+
+This is the SSBUMP on the right side, baked by the example. The picture leaves out the ambient occlusion, which is in the alpha channel.
+
+<img src="examples/ssbump.png" width="512" alt="The SSBUMP of the rocks">
+
+For a lamp or the sun, with the light direction in tangent space:
+
+```GLSL
+const mat3 BASIS = mat3(0.81649658, 0.0, 0.57735027, -0.40824829, 0.70710678, 0.57735027, -0.40824829, -0.70710678, 0.57735027);
+
+float diffuse = max(dot(texture(ssbumpMap, uv).rgb, lightDirection * BASIS), 0.0);
+```
+
+Without shadows this is the same as `dot(normal, lightDirection)`. Do not turn the SSBUMP into a normal and normalize it, because that throws the shadows away.
+
+The shadows are soft and approximate, because only three directions are stored. Low areas also get darker when the light comes straight at them, where a real shadow would not reach.
+
+`examples/example.c` bakes a wall of rocks and lights it with OpenGL, with a flashlight and with baked lightmaps. It only needs [GLFW](https://www.glfw.org). [examples/ssbump.frag](examples/ssbump.frag) has all of the lighting, with comments.
+
+### Quality and speed
+
+`directions`, `samples` and `maxDistance` trade speed for accuracy. The defaults suit most textures. Tall vertical walls need more, for example 32 samples and a distance of 256.
+
+Compile with optimizations. SSE2 is used by default on x86. AVX2 (`-mavx2`, or `/arch:AVX2` with MSVC) can be a little faster.
+
+### License
+
+MIT. See [LICENSE](LICENSE).
