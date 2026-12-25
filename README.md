@@ -4,7 +4,7 @@ A single header library that bakes self-shadowing bump maps (SSBUMP) from height
 
 An SSBUMP does the job of a normal map, but nearby heights also cast soft shadows on each other. The shadows are baked in, so they cost nothing extra to render.
 
-To bake images without writing code, use the command line tool [ssbump_cli](https://github.com/Sir-Irk/ssbump_cli).
+Here is a CLI tool using this library to bake SSBUMP maps [ssbump_cli](https://github.com/Sir-Irk/ssbump_cli).
 
 [Valve's white paper by Chris Green](https://cdn.akamai.steamstatic.com/apps/valve/2007/SIGGRAPH2007_EfficientSelfShadowedRadiosityNormalMapping.pdf)
 
