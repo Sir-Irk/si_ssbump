@@ -1,48 +1,100 @@
 # si_ssbump
 
-A single header library that bakes self-shadowing bump maps (SSBUMP) from height maps, on the CPU.
+A single header library for C and C++ that bakes self-shadowing bump maps (SSBUMP) from height maps, on the CPU.
 
-An SSBUMP does the job of a normal map, but nearby heights also cast soft shadows on each other. The shadows are baked in, so they cost nothing extra to render.
+![The same rocks lit like a normal map and with an SSBUMP](examples/lighting.jpg)
 
-Here is a CLI tool using this library to bake SSBUMP maps [ssbump_cli](https://github.com/Sir-Irk/ssbump_cli).
+A flashlight shines across the rocks from the bottom right. Left: lit like a normal map. Right: lit with an SSBUMP and its ambient occlusion, so the rocks cast shadows on the ground.
 
-[Valve's white paper by Chris Green](https://cdn.akamai.steamstatic.com/apps/valve/2007/SIGGRAPH2007_EfficientSelfShadowedRadiosityNormalMapping.pdf)
+An SSBUMP does the job of a normal map, but nearby heights also cast soft shadows on each other. The shadows are baked into the texture, so they cost nothing extra to render. The Source engine supports them, and your own shader needs [one line](#lighting-with-an-ssbump).
+
+Here is a CLI tool using this library to bake SSBUMP maps [ssbump_cli](https://github.com/Sir-Irk/ssbump_cli). You do not need to write any code to use it, and there is a [Windows download](https://github.com/Sir-Irk/ssbump_cli/releases/latest).
+
+The technique comes from [Valve's white paper by Chris Green](https://cdn.akamai.steamstatic.com/apps/valve/2007/SIGGRAPH2007_EfficientSelfShadowedRadiosityNormalMapping.pdf).
 
 Features:
- - Heights from an 8 bit image, or float heights for 16 bit and float height maps
+ - Heights from an 8 bit height map or color texture, or float heights for 16 bit and float height maps
  - Ambient occlusion in the alpha channel, with its own strength, radius and quality
  - Wrap-around edges for textures that tile
  - No random rays, so no noise
  - A mode that matches the shadows of Valve's `height2ssbump`
  - SSE2 and AVX2 code paths, with a scalar fallback for other CPUs
+ - No dependencies besides the C standard library
  - Can bake rows separately, to split the work over your own threads
 
 The output has the same channel order and brightness as Valve's `height2ssbump`. See [Matching Valve's height2ssbump](#matching-valves-height2ssbump).
 
-### Basic Usage:
+### Basic usage
+
+Copy `si_ssbump.h` into your project. This is a whole program that uses [stb_image](https://github.com/nothings/stb) to read and write the files:
 
 ```C
 #define SI_SSBUMP_IMPLEMENTATION
 #include "si_ssbump.h"
 
-int main()
+// https://github.com/nothings/stb
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
+int main(void)
 {
-    uint32_t *image = //...load pixels from a height map;
+    int w, h;
+    uint32_t *image = (uint32_t *)stbi_load("height.png", &w, &h, NULL, 4); // Always 4 channels
+    if (!image) return 1;
 
     sisb_options options = sisb_default_options();
-    options.scale = 2.0f;
-    options.edge = sisb_edge_wrap; // The texture tiles
-    options.occlusionInAlpha = 1;
-    uint32_t *ssbump = sisb_ssbump(image, imageWidth, imageHeight, &options);
+    options.scale = 2.0f;          // White is 16 pixels above black
+    options.edge = sisb_edge_wrap; // Only for textures that tile
+    options.occlusionInAlpha = 1;  // Ambient occlusion in alpha
+    uint32_t *ssbump = sisb_ssbump(image, w, h, &options);
+    if (!ssbump) return 1;
 
-    //... write the SSBUMP to a file
+    stbi_write_png("ssbump.png", w, h, 4, ssbump, w * 4);
 
     free(ssbump);
+    stbi_image_free(image);
     return 0;
 }
 ```
 
+On Linux, build it with `cc -O2 bake.c -o bake -lm`. Define `SI_SSBUMP_IMPLEMENTATION` in one file only, and include the header normally everywhere else.
+
+`scale` is the depth, and the option you will change the most. At 1, white is 8 pixels above black.
+
 Functions ending in `_buffer` write to a buffer that you pass in. Functions that return a buffer allocate it, and you free it. [API.md](API.md) lists all of the functions and options.
+
+### Height maps and color textures
+
+A height map is a grey image where white is high and black is low. It gives the best results. For 16 bit or float height maps, use `sisb_ssbump_from_heights`, because 8 bits can leave visible steps on smooth slopes.
+
+Without a height map, you can pass in a color texture. Its brightness becomes the height, and a little blur keeps the grain from turning into bumps:
+
+```C
+options.blurRadius = 2.0f;
+```
+
+Brightness is not really height, so check the result. Dark paint and shadows in a photo become dents, and bright spots become bumps. It works best when the low parts are also the dark parts, like the gaps between bricks.
+
+Do not pass in a normal map. Its colors are directions and not heights.
+
+### Using it in the Source engine
+
+Bake the texture with [ssbump_cli](https://github.com/Sir-Irk/ssbump_cli) or your own code, convert it to a VTF, and set `$ssbump` in the material:
+
+```
+LightmappedGeneric
+{
+    "$basetexture" "mymod/wall"
+    "$bumpmap"     "mymod/wall-ssbump"
+    "$ssbump"      "1"
+}
+```
+
+In the Source SDK 2013, `$ssbump` works in `LightmappedGeneric` and `WorldVertexTransition`, which are for brushes and displacements. The model shader, `VertexLitGeneric`, does not have it.
+
+Its shaders add up the three lightmaps directly, which makes flat surfaces brighter than with a normal map. If that is a problem, set `brightness` to 0.57735. They also do not use ambient occlusion from alpha.
 
 ### What the channels mean
 
@@ -57,13 +109,11 @@ A flat surface with nothing around it is 147 in red, green and blue. If your sha
 
 ### Lighting with an SSBUMP
 
-![The same rocks lit like a normal map and with an SSBUMP](examples/lighting.jpg)
-
-A flashlight shines across the rocks from the bottom right. Left: lit like a normal map. Right: lit with the SSBUMP and its ambient occlusion, so the rocks cast shadows on the ground.
-
-This is the SSBUMP on the right side, baked by the example. The picture leaves out the ambient occlusion, which is in the alpha channel.
+This is the SSBUMP of the rocks at the top of the page. The picture leaves out the ambient occlusion, which is in the alpha channel.
 
 <img src="examples/ssbump.png" width="512" alt="The SSBUMP of the rocks">
+
+Load the texture as plain RGBA and not as sRGB, because it holds amounts of light and not colors. Normal mipmaps work.
 
 For a lamp or the sun, with the light direction in tangent space:
 
@@ -81,19 +131,15 @@ The shadows are soft and approximate, because only three directions are stored. 
 
 ### Ambient occlusion
 
-Set `occlusionInAlpha` to write ambient occlusion to alpha. By default it searches the same area as the shadows. These options change it without changing the shadows in red, green and blue:
+Set `occlusionInAlpha` to write ambient occlusion to alpha. By default it searches the same area as the shadows. `occlusionStrength` and `occlusionRadius` change how dark it is and how far it reaches, without changing the shadows in red, green and blue:
 
 ```C
 options.occlusionInAlpha = 1;
-options.occlusionStrength = 1.5f;  // 0 is none, 1 is the real amount, and above 1 is darker
-options.occlusionRadius = 32;      // Fades out over this many pixels
-options.occlusionDirections = 32;  // Directions to search around each pixel
-options.occlusionSamples = 24;     // Heights to check along each direction
+options.occlusionStrength = 1.5f; // 0 is none, 1 is the real amount, and above 1 is darker
+options.occlusionRadius = 32;     // Fades out over this many pixels
 ```
 
-This library does not cast rays, so there is no ray count. `occlusionDirections` and `occlusionSamples` take its place, and higher values are more accurate but slower.
-
-The shadows have their own versions of these options: `shadow`, `maxDistance`, `directions` and `samples`.
+This library does not cast rays, so there is no ray count. `occlusionDirections` and `occlusionSamples` take its place. [API.md](API.md#options) explains them.
 
 ### Matching Valve's height2ssbump
 
@@ -110,7 +156,7 @@ This was compared with the version of the tool from Portal 2. Some differences r
 
 ### Quality and speed
 
-`directions`, `samples` and `maxDistance` trade speed for accuracy. The defaults suit most textures. Tall vertical walls need more, for example 32 samples and a distance of 256.
+`directions`, `samples` and `maxDistance` trade speed for accuracy. The defaults suit most textures, and a 1024x1024 image takes about a quarter of a second on one core of a Ryzen 5 5600X. Tall vertical walls need more, for example 32 samples and a distance of 256.
 
 Compile with optimizations. SSE2 is used by default on x86. AVX2 (`-mavx2`, or `/arch:AVX2` with MSVC) can be a little faster.
 
