@@ -81,12 +81,17 @@ int sisb_gpu_ssbump_from_heights_buffer(sisb_gpu *gpu, const float *heights, uin
 int sisb_gpu_set_image(sisb_gpu *gpu, const uint32_t *in, int32_t w, int32_t h, sisb_height_source source);
 int sisb_gpu_set_heights(sisb_gpu *gpu, const float *heights, int32_t w, int32_t h);
 int sisb_gpu_ssbump_texture(sisb_gpu *gpu, uint32_t texture, const sisb_options *options);
+
+// For heights that are already in a texture. The second one is sisb_blur_height_map with textures.
+int sisb_gpu_set_heights_texture(sisb_gpu *gpu, uint32_t texture);
+int sisb_gpu_blur_height_map_texture(sisb_gpu *gpu, uint32_t in, uint32_t out, float radius, sisb_edge_mode edge);
 ```
 
 - **Context:** the one that you created `gpu` with has to be current for every call. The functions put back the OpenGL state that they change, and clear errors that you have not read with `glGetError` yet.
 - **Failure:** nothing falls back to the CPU on its own. Call the CPU version yourself if you want that.
 - **Your texture:** `GL_RGBA8`, 2D and the same size as the heights. Only the first level is written, so update the mipmaps after each bake.
-- **Kept heights:** the four functions that bake to memory replace the heights from `sisb_gpu_set_image` and `sisb_gpu_set_heights`.
+- **Kept heights:** the four functions that bake to memory replace the heights from `sisb_gpu_set_image`, `sisb_gpu_set_heights` and `sisb_gpu_set_heights_texture`.
+- **Height textures:** the red channel of the first level of a 2D texture, in any format that a shader reads as floats, like `GL_R32F`, `GL_R16` or `GL_RGBA8`. `sisb_gpu_set_heights_texture` copies it, so you can change or delete the texture afterwards. The blur writes to `out`, which must be `GL_R32F` and the same size as `in`, and can be the same texture. It leaves the kept heights alone, so you can blur and add up several layers of heights in your own textures and then bake the sum.
 - **Size:** up to the largest texture of the GPU, normally 16384x16384. `sisb_gpu` keeps its textures for the next bake until you destroy it.
 - **Heights:** NaN and infinity give undefined pixels, and so can slopes in the thousands. The CPU version is not accurate for those either.
 - **Windows:** `wglGetProcAddress` is not enough as a loader, because it leaves out the functions of OpenGL 1.1. Get those from `opengl32.dll` with `GetProcAddress`.

@@ -32,6 +32,7 @@
  *
  *
  * Changelog:
+ *     1.1 Added sisb_gpu_set_heights_texture and sisb_gpu_blur_height_map_texture, for heights that are already on the GPU.
  *     1.0 First public version.
  *
  ***************************************************************************/
@@ -53,7 +54,7 @@
 #endif
 
 #define SISB_GPU_VERSION_MAJOR 1
-#define SISB_GPU_VERSION_MINOR 0
+#define SISB_GPU_VERSION_MINOR 1
 
 #ifdef __cplusplus
 extern "C" {
@@ -112,6 +113,18 @@ sisb_gpu_ssbump_texture(sisb_gpu *gpu, uint32_t texture, const sisb_options *opt
 // Bakes into the first level of your own 2D texture, which must be GL_RGBA8 and the same size as the heights
 // Does not update mipmaps, and ignores "heightSource". An "occlusionMap" is copied to the GPU every time
 
+// Heights that are already in a texture never have to leave the GPU. These read the red channel of the first level of your own
+// 2D texture as heights. It can have any format that a shader reads as floats, like GL_R32F, GL_R16 or GL_RGBA8, and any filter.
+
+SISB_DEF int
+sisb_gpu_set_heights_texture(sisb_gpu *gpu, uint32_t texture);
+// Copies the heights from a texture for sisb_gpu_ssbump_texture. Later changes to the texture do not change the copy
+
+SISB_DEF int
+sisb_gpu_blur_height_map_texture(sisb_gpu *gpu, uint32_t in, uint32_t out, float radius, sisb_edge_mode edge);
+// Same as sisb_blur_height_map but with textures. "out" must be GL_R32F and the same size as "in", and can be the same texture
+// A radius below 1 copies the heights. Does not change the heights that are kept for sisb_gpu_ssbump_texture
+
 #ifdef __cplusplus
 }
 #endif
@@ -151,6 +164,9 @@ extern "C" {
 #define SISB__GL_TEXTURE_WIDTH 0x1000
 #define SISB__GL_TEXTURE_HEIGHT 0x1001
 #define SISB__GL_TEXTURE_INTERNAL_FORMAT 0x1003
+#define SISB__GL_TEXTURE_RED_TYPE 0x8C10
+#define SISB__GL_UNSIGNED_NORMALIZED 0x8C17
+#define SISB__GL_SIGNED_NORMALIZED 0x8F9C
 #define SISB__GL_TEXTURE_MAG_FILTER 0x2800
 #define SISB__GL_TEXTURE_MIN_FILTER 0x2801
 #define SISB__GL_TEXTURE_WRAP_S 0x2802
@@ -205,6 +221,9 @@ extern "C" {
     X(void, DeleteTextures, (int32_t count, const uint32_t *textures))                                                                     \
     X(void, BindTexture, (uint32_t target, uint32_t texture))                                                                              \
     X(void, BindSampler, (uint32_t unit, uint32_t sampler))                                                                                \
+    X(void, GenSamplers, (int32_t count, uint32_t *samplers))                                                                              \
+    X(void, DeleteSamplers, (int32_t count, const uint32_t *samplers))                                                                     \
+    X(void, SamplerParameteri, (uint32_t sampler, uint32_t name, int32_t value))                                                           \
     X(void, TexParameteri, (uint32_t target, uint32_t name, int32_t value))                                                                \
     X(void, TexStorage2D, (uint32_t target, int32_t levels, uint32_t format, int32_t w, int32_t h))                                        \
     X(void,                                                                                                                                \
@@ -262,9 +281,11 @@ struct sisb_gpu
 #undef SISB__GL_MEMBER
 
     uint32_t convertProgram;
+    uint32_t copyProgram;
     uint32_t blurProgram;
     uint32_t bakeProgram;
     uint32_t buffers[4]; // The settings, then the three tables of the bake shader
+    uint32_t sampler;    // Reads single pixels from a texture of the caller, whatever its own filter is
     uint32_t textures[sisb__gpu_texture_count];
     int32_t sizes[sisb__gpu_texture_count][2];
     int32_t maxTextureSize;
@@ -319,6 +340,20 @@ static const char *const sisb__convert_shader[] = {
     "    if (source == 1) height = color.r;\n",
     "    if (source == 2) height = float(c >> 24);\n",
     "    imageStore(result, pixel, vec4(height * (1.0 / 255.0)));\n",
+    "}\n",
+};
+// clang-format on
+
+// clang-format off
+static const char *const sisb__copy_shader[] = {
+    "#version 430 core\n",
+    "layout(local_size_x = 8, local_size_y = 8) in;\n",
+    "layout(binding = 0) uniform sampler2D heights;\n",
+    "layout(binding = 0, r32f) writeonly uniform image2D result;\n",
+    "void main() {\n",
+    "    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);\n",
+    "    if (any(greaterThanEqual(pixel, textureSize(heights, 0)))) return;\n",
+    "    imageStore(result, pixel, vec4(texelFetch(heights, pixel, 0).r));\n",
     "}\n",
 };
 // clang-format on
@@ -769,15 +804,61 @@ sisb__gpu_upload_image(sisb_gpu *gpu, const uint32_t *in, int32_t w, int32_t h, 
     return gpu->hasHeights;
 }
 
+// Reads the size and the format of the first level of a 2D texture of the caller, and leaves it bound. Returns 0 if it is not one.
+static int
+sisb__gpu_texture_info(sisb_gpu *gpu, uint32_t texture, int32_t *w, int32_t *h, int32_t *format)
+{
+    *w = *h = *format = 0;
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
+    gpu->gl_GetTexLevelParameteriv(SISB__GL_TEXTURE_2D, 0, SISB__GL_TEXTURE_WIDTH, w);
+    gpu->gl_GetTexLevelParameteriv(SISB__GL_TEXTURE_2D, 0, SISB__GL_TEXTURE_HEIGHT, h);
+    gpu->gl_GetTexLevelParameteriv(SISB__GL_TEXTURE_2D, 0, SISB__GL_TEXTURE_INTERNAL_FORMAT, format);
+    if (gpu->gl_GetError() || !texture) {
+        sisb__gpu_clear_errors(gpu);
+        return 0;
+    }
+    return 1;
+}
+
+// For a texture of the caller that heights are read from. Sets its size, and leaves it bound.
+static int
+sisb__gpu_height_texture(sisb_gpu *gpu, uint32_t texture, int32_t *w, int32_t *h)
+{
+    int32_t format;
+    int32_t redType = 0;
+    int isTexture = sisb__gpu_texture_info(gpu, texture, w, h, &format);
+    gpu->gl_GetTexLevelParameteriv(SISB__GL_TEXTURE_2D, 0, SISB__GL_TEXTURE_RED_TYPE, &redType);
+    if (!isTexture || (redType != SISB__GL_FLOAT && redType != SISB__GL_UNSIGNED_NORMALIZED && redType != SISB__GL_SIGNED_NORMALIZED)) {
+        return sisb__gpu_fail(gpu, "The heights must be in a 2D texture with a red channel that shaders read as floats");
+    }
+    return sisb__gpu_valid_size(gpu, *w, *h);
+}
+
+// Copies the red channel of a texture to a GL_R32F texture of the same size
+static int
+sisb__gpu_copy(sisb_gpu *gpu, uint32_t from, uint32_t to, int32_t w, int32_t h)
+{
+    gpu->gl_UseProgram(gpu->copyProgram);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, from);
+    gpu->gl_BindSampler(0, gpu->sampler);
+    gpu->gl_BindImageTexture(0, to, 0, 0, 0, SISB__GL_WRITE_ONLY, SISB__GL_R32F);
+    gpu->gl_DispatchCompute((uint32_t)(w + 7) / 8, (uint32_t)(h + 7) / 8, 1);
+    gpu->gl_MemoryBarrier(SISB__GL_ALL_BARRIER_BITS);
+    gpu->gl_BindSampler(0, 0);
+    return sisb__gpu_check(gpu);
+}
+
 // NOTE: Windows resets a GPU that is busy with one task for two seconds, so the work is split into tasks of at most this many
 // height lookups. That takes about a millisecond on a fast GPU.
 #define SISB__GPU_TASK_SIZE (1 << 28)
 
-// Does the same as sisb_blur_height_map. "which" is set to the texture that holds the result.
+// Does the same as sisb_blur_height_map, with the red channel of the texture "in" as the heights. Writes to "out", which can be
+// the same texture, or to a kept texture if "out" is 0. "result" is set to the texture that holds the blurred heights. That is
+// "in" if there was nothing to blur, and then "out" is not written.
 static int
-sisb__gpu_blur(sisb_gpu *gpu, int32_t w, int32_t h, float radius, sisb_edge_mode edge, int32_t *which)
+sisb__gpu_blur(sisb_gpu *gpu, uint32_t in, uint32_t out, int32_t w, int32_t h, float radius, sisb_edge_mode edge, uint32_t *result)
 {
-    *which = sisb__gpu_heights;
+    *result = in;
     if (!(radius >= 1.0f)) {
         return 1;
     }
@@ -786,24 +867,27 @@ sisb__gpu_blur(sisb_gpu *gpu, int32_t w, int32_t h, float radius, sisb_edge_mode
     sisb__generate_gaussian_box(boxes, 3, radius);
     int32_t maxBoxRadius = (sisb__min(w, h) - 1) / 2;
 
+    gpu->gl_BindSampler(0, gpu->sampler);
     for (int32_t i = 0; i < 3; ++i) {
         int32_t boxRadius = sisb__min(boxes[i], maxBoxRadius);
         if (boxRadius <= 0) {
             continue;
         }
-        if (!sisb__gpu_resize(gpu, sisb__gpu_temp, SISB__GL_R32F, w, h) || !sisb__gpu_resize(gpu, sisb__gpu_blurred, SISB__GL_R32F, w, h)) {
+        if (!sisb__gpu_resize(gpu, sisb__gpu_temp, SISB__GL_R32F, w, h) ||
+            (!out && !sisb__gpu_resize(gpu, sisb__gpu_blurred, SISB__GL_R32F, w, h))) {
             return 0;
         }
+        uint32_t blurred = out ? out : gpu->textures[sisb__gpu_blurred];
         gpu->gl_UseProgram(gpu->blurProgram);
         gpu->gl_Uniform1i(1, boxRadius);
         gpu->gl_Uniform1i(3, edge == sisb_edge_wrap);
         for (int32_t vertical = 0; vertical < 2; ++vertical) {
-            int32_t from = vertical ? sisb__gpu_temp : *which;
-            int32_t to = vertical ? sisb__gpu_blurred : sisb__gpu_temp;
+            uint32_t from = vertical ? gpu->textures[sisb__gpu_temp] : *result;
+            uint32_t to = vertical ? blurred : gpu->textures[sisb__gpu_temp];
             int32_t lines = vertical ? w : h;
             int32_t length = vertical ? h : w;
-            gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, gpu->textures[from]);
-            gpu->gl_BindImageTexture(0, gpu->textures[to], 0, 0, 0, SISB__GL_WRITE_ONLY, SISB__GL_R32F);
+            gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, from);
+            gpu->gl_BindImageTexture(0, to, 0, 0, 0, SISB__GL_WRITE_ONLY, SISB__GL_R32F);
             gpu->gl_Uniform1i(2, vertical);
 
             // A quarter of the size of the other tasks, because every line has to be walked in order
@@ -816,8 +900,9 @@ sisb__gpu_blur(sisb_gpu *gpu, int32_t w, int32_t h, float radius, sisb_edge_mode
             }
             gpu->gl_MemoryBarrier(SISB__GL_ALL_BARRIER_BITS);
         }
-        *which = sisb__gpu_blurred;
+        *result = blurred;
     }
+    gpu->gl_BindSampler(0, 0);
     return sisb__gpu_check(gpu);
 }
 
@@ -984,9 +1069,9 @@ sisb__gpu_bake(sisb_gpu *gpu, uint32_t texture, const sisb_options *options)
 {
     int32_t w = gpu->sizes[sisb__gpu_heights][0];
     int32_t h = gpu->sizes[sisb__gpu_heights][1];
-    int32_t heights;
+    uint32_t heights;
     double lookups;
-    if (!sisb__gpu_blur(gpu, w, h, options->blurRadius, options->edge, &heights) ||
+    if (!sisb__gpu_blur(gpu, gpu->textures[sisb__gpu_heights], 0, w, h, options->blurRadius, options->edge, &heights) ||
         !sisb__gpu_upload_settings(gpu, w, h, options, &lookups)) {
         return 0;
     }
@@ -1004,7 +1089,7 @@ sisb__gpu_bake(sisb_gpu *gpu, uint32_t texture, const sisb_options *options)
     }
 
     int32_t wrap = options->edge == sisb_edge_wrap ? SISB__GL_REPEAT : SISB__GL_CLAMP_TO_EDGE;
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, gpu->textures[heights]);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, heights);
     gpu->gl_TexParameteri(SISB__GL_TEXTURE_2D, SISB__GL_TEXTURE_WRAP_S, wrap);
     gpu->gl_TexParameteri(SISB__GL_TEXTURE_2D, SISB__GL_TEXTURE_WRAP_T, wrap);
     gpu->gl_BindImageTexture(0, texture, 0, 0, 0, SISB__GL_WRITE_ONLY, SISB__GL_RGBA8);
@@ -1138,18 +1223,51 @@ sisb_gpu_ssbump_texture(sisb_gpu *gpu, uint32_t texture, const sisb_options *opt
 
     sisb__gpu_state state;
     sisb__gpu_begin(gpu, &state);
-    int32_t w = 0, h = 0, format = 0;
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
-    gpu->gl_GetTexLevelParameteriv(SISB__GL_TEXTURE_2D, 0, SISB__GL_TEXTURE_WIDTH, &w);
-    gpu->gl_GetTexLevelParameteriv(SISB__GL_TEXTURE_2D, 0, SISB__GL_TEXTURE_HEIGHT, &h);
-    gpu->gl_GetTexLevelParameteriv(SISB__GL_TEXTURE_2D, 0, SISB__GL_TEXTURE_INTERNAL_FORMAT, &format);
+    int32_t w, h, format;
     int result;
-    if (gpu->gl_GetError() || !texture || format != SISB__GL_RGBA8 || w != gpu->sizes[sisb__gpu_heights][0] ||
-        h != gpu->sizes[sisb__gpu_heights][1]) {
-        sisb__gpu_clear_errors(gpu);
+    if (!sisb__gpu_texture_info(gpu, texture, &w, &h, &format) || format != SISB__GL_RGBA8 ||
+        w != gpu->sizes[sisb__gpu_heights][0] || h != gpu->sizes[sisb__gpu_heights][1]) {
         result = sisb__gpu_fail(gpu, "The texture must be a GL_RGBA8 2D texture of the same size as the heights");
     } else {
         result = sisb__gpu_bake(gpu, texture, options);
+    }
+    sisb__gpu_end(gpu, &state);
+    return result;
+}
+
+SISB_DEF int
+sisb_gpu_set_heights_texture(sisb_gpu *gpu, uint32_t texture)
+{
+    sisb__gpu_state state;
+    sisb__gpu_begin(gpu, &state);
+    int32_t w, h;
+    gpu->hasHeights = sisb__gpu_height_texture(gpu, texture, &w, &h) && sisb__gpu_resize(gpu, sisb__gpu_heights, SISB__GL_R32F, w, h) &&
+                      sisb__gpu_copy(gpu, texture, gpu->textures[sisb__gpu_heights], w, h);
+    sisb__gpu_end(gpu, &state);
+    return gpu->hasHeights;
+}
+
+SISB_DEF int
+sisb_gpu_blur_height_map_texture(sisb_gpu *gpu, uint32_t in, uint32_t out, float radius, sisb_edge_mode edge)
+{
+    if (edge != sisb_edge_clamp && edge != sisb_edge_wrap) {
+        return sisb__gpu_fail(gpu, "The edge mode is not valid");
+    }
+
+    sisb__gpu_state state;
+    sisb__gpu_begin(gpu, &state);
+    int32_t w, h, outW, outH, format;
+    int result = sisb__gpu_height_texture(gpu, in, &w, &h);
+    if (result) {
+        int isTexture = sisb__gpu_texture_info(gpu, out, &outW, &outH, &format);
+        if (!isTexture || format != SISB__GL_R32F || outW != w || outH != h) {
+            result = sisb__gpu_fail(gpu, "The output must be a GL_R32F 2D texture of the same size as the input");
+        }
+    }
+    uint32_t blurred = out;
+    result = result && sisb__gpu_blur(gpu, in, out, w, h, radius, edge, &blurred);
+    if (result && blurred != out) {
+        result = sisb__gpu_copy(gpu, in, out, w, h); // There was nothing to blur
     }
     sisb__gpu_end(gpu, &state);
     return result;
@@ -1169,7 +1287,9 @@ sisb_gpu_destroy(sisb_gpu *gpu)
     }
     gpu->gl_DeleteTextures(sisb__gpu_texture_count, gpu->textures);
     gpu->gl_DeleteBuffers(4, gpu->buffers);
+    gpu->gl_DeleteSamplers(1, &gpu->sampler);
     gpu->gl_DeleteProgram(gpu->convertProgram);
+    gpu->gl_DeleteProgram(gpu->copyProgram);
     gpu->gl_DeleteProgram(gpu->blurProgram);
     gpu->gl_DeleteProgram(gpu->bakeProgram);
     SISB_FREE(gpu);
@@ -1221,9 +1341,13 @@ sisb_gpu_create(sisb_gpu_loader loader, const char **error)
     gpu->gl_GetIntegerv(SISB__GL_MAX_TEXTURE_SIZE, &gpu->maxTextureSize);
     gpu->gl_GetInteger64v(SISB__GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &gpu->maxTableSize);
     gpu->gl_GenBuffers(4, gpu->buffers);
+    gpu->gl_GenSamplers(1, &gpu->sampler);
+    gpu->gl_SamplerParameteri(gpu->sampler, SISB__GL_TEXTURE_MIN_FILTER, SISB__GL_NEAREST);
+    gpu->gl_SamplerParameteri(gpu->sampler, SISB__GL_TEXTURE_MAG_FILTER, SISB__GL_NEAREST);
 #define SISB__GPU_COMPILE(lines) sisb__gpu_compile(gpu, lines, (int32_t)(sizeof(lines) / sizeof((lines)[0])))
     gpu->convertProgram = SISB__GPU_COMPILE(sisb__convert_shader);
-    gpu->blurProgram = gpu->convertProgram ? SISB__GPU_COMPILE(sisb__blur_shader) : 0;
+    gpu->copyProgram = gpu->convertProgram ? SISB__GPU_COMPILE(sisb__copy_shader) : 0;
+    gpu->blurProgram = gpu->copyProgram ? SISB__GPU_COMPILE(sisb__blur_shader) : 0;
     gpu->bakeProgram = gpu->blurProgram ? SISB__GPU_COMPILE(sisb__bake_shader) : 0;
 #undef SISB__GPU_COMPILE
     if (!gpu->bakeProgram || !sisb__gpu_check(gpu)) {
