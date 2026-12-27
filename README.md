@@ -63,6 +63,8 @@ int main(void)
 
 On Linux, build it with `cc -O2 bake.c -o bake -lm`. Define `SI_SSBUMP_IMPLEMENTATION` in one file only, and include the header normally everywhere else.
 
+To try it without stb_image or a height map, build [examples/bake_cpu.c](examples/bake_cpu.c). It makes its own heights.
+
 `scale` is the depth, and the option you will change the most. At 1, white is 8 pixels above black.
 
 Functions ending in `_buffer` write to a buffer that you pass in. Functions that return a buffer allocate it, and you free it. [API.md](API.md) lists all of the functions and options.
@@ -189,6 +191,8 @@ uint32_t *ssbump = sisb_gpu_ssbump(gpu, image, w, h, &options);
 sisb_gpu_set_image(gpu, image, w, h, sisb_height_luminance);
 sisb_gpu_ssbump_texture(gpu, texture, &options);
 ```
+
+[examples/bake_gpu.c](examples/bake_gpu.c) is a whole program that bakes to memory, using GLFW.
 
 There is nothing extra to link. If the linker says that functions like `sisb_ssbump` are defined more than once, remove `SI_SSBUMP_IMPLEMENTATION` from your other file.
 
