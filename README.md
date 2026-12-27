@@ -1,6 +1,6 @@
 # si_ssbump
 
-A single header library for C and C++ that bakes self-shadowing bump maps (SSBUMP) from height maps, on the CPU.
+A single header library for C and C++ that bakes self-shadowing bump maps (SSBUMP) from height maps, on the CPU. A second header does the same [on the GPU](#baking-on-the-gpu).
 
 ![The same rocks lit like a normal map and with an SSBUMP](examples/lighting.jpg)
 
@@ -22,6 +22,7 @@ Features:
  - SSE2 and AVX2 code paths, with a scalar fallback for other CPUs
  - No dependencies besides the C standard library
  - Can bake rows separately, to split the work over your own threads
+ - An optional GPU version in its own header, fast enough to change options live
 
 The output has the same channel order and brightness as Valve's `height2ssbump`. See [Matching Valve's height2ssbump](#matching-valves-height2ssbump).
 
@@ -166,11 +167,47 @@ options.heightSource = sisb_height_alpha; // Valve's tool reads heights from alp
 
 This was compared with the version of the tool from Portal 2. Some differences remain. Valve's output is shifted half a pixel up and to the left, has some noise because it casts a limited number of rays, and keeps the heights in alpha. This library lines up with the height map, and its alpha is 255 or ambient occlusion. Valve's smoothing filter (`-f`) is not included either.
 
+### Baking on the GPU
+
+`si_ssbump_gpu.h` bakes the same maps with OpenGL 4.3 compute shaders. It takes the same options, and the results are normally within 1 or 2 out of 255 of the CPU version. You only need it if you want it: `si_ssbump.h` has no OpenGL in it.
+
+Copy both headers into your project, and include this one:
+
+```C
+#define SI_SSBUMP_GPU_IMPLEMENTATION // In one file only. Also turns on the implementation of si_ssbump.h
+#include "si_ssbump_gpu.h"
+
+// With an OpenGL 4.3 context current. This is for GLFW, and other libraries have a function like it
+const char *error;
+sisb_gpu *gpu = sisb_gpu_create((sisb_gpu_loader)glfwGetProcAddress, &error);
+if (!gpu) printf("%s\n", error);
+
+// Bake to memory, like sisb_ssbump
+uint32_t *ssbump = sisb_gpu_ssbump(gpu, image, w, h, &options);
+
+// Or bake into your own GL_RGBA8 texture. Call the second line again whenever the options change
+sisb_gpu_set_image(gpu, image, w, h, sisb_height_luminance);
+sisb_gpu_ssbump_texture(gpu, texture, &options);
+```
+
+There is nothing extra to link. If the linker says that functions like `sisb_ssbump` are defined more than once, remove `SI_SSBUMP_IMPLEMENTATION` from your other file.
+
+It is over a hundred times faster on the computer in [the table below](#quality-and-speed). macOS stops at OpenGL 4.1, so use the CPU version there. [API.md](API.md#baking-on-the-gpu) has the details.
+
 ### Quality and speed
 
-`directions`, `samples` and `maxDistance` trade speed for accuracy. The defaults suit most textures, and a 1024x1024 image takes about a quarter of a second on one core of a Ryzen 5 5600X. Tall vertical walls need more, for example 32 samples and a distance of 256.
+`directions`, `samples` and `maxDistance` trade speed for accuracy. The defaults suit most textures. Tall vertical walls need more, for example 32 samples and a distance of 256.
 
-Compile with optimizations. SSE2 is used by default on x86. AVX2 (`-mavx2`, or `/arch:AVX2` with MSVC) can be a little faster.
+Compile with optimizations. SSE2 is used by default on x86, and AVX2 (`-mavx2`, or `/arch:AVX2` with MSVC) is faster. These are times for a 2048x2048 height map:
+
+| Options | CPU, SSE2 | CPU, AVX2 | GPU |
+| --- | --- | --- | --- |
+| Defaults | 1.00 s | 0.69 s | 5 ms |
+| `occlusionInAlpha` | 1.20 s | 0.91 s | 5 ms |
+| and `occlusionRadius` 32 | 3.63 s | 2.25 s | 11 ms |
+| and 8 occlusion directions and samples | 1.80 s | 1.09 s | 6 ms |
+
+The CPU is one core of a Ryzen 5 5600X, and the GPU is a Radeon RX 6800 XT that bakes into a texture. Getting the result back into memory adds about 4 ms.
 
 ### License
 
