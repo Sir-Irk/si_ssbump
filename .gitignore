@@ -1,4 +1,7 @@
 /examples/example
+/examples/bake_cpu
+/examples/bake_gpu
+/examples/*.ppm
 *.exe
 *.obj
 *.o
