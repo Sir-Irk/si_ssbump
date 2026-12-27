@@ -380,6 +380,165 @@ check_texture(void)
     free(out);
 }
 
+static uint32_t
+new_height_texture(const float *heights, int32_t w, int32_t h)
+{
+    uint32_t texture = new_texture(SISB__GL_R32F, w, h);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
+    gpu->gl_TexSubImage2D(SISB__GL_TEXTURE_2D, 0, 0, 0, w, h, SISB__GL_RED, SISB__GL_FLOAT, heights);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
+    return texture;
+}
+
+static void
+read_texture(uint32_t texture, uint32_t format, uint32_t type, void *out)
+{
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
+    gpu->gl_GetTexImage(SISB__GL_TEXTURE_2D, 0, format, type, out);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
+}
+
+static float
+largest_height_difference(const float *a, const float *b, size_t count)
+{
+    float largest = 0.0f;
+    for (size_t i = 0; i < count; ++i) {
+        largest = sisb__max(largest, fabsf(a[i] - b[i]));
+    }
+    return largest;
+}
+
+// Heights that come from a texture instead of from memory
+static void
+check_height_texture(void)
+{
+    int32_t w = 131, h = 90;
+    size_t count = (size_t)w * h;
+    float *heights = make_heights(w, h, 0);
+    float *blurred = (float *)new_pixels(w, h);
+    float *read = (float *)new_pixels(w, h);
+    uint32_t *fromMemory = (uint32_t *)new_pixels(w, h);
+    uint32_t *fromTexture = (uint32_t *)new_pixels(w, h);
+    uint32_t in = new_height_texture(heights, w, h);
+    uint32_t out = new_height_texture(heights, w, h);
+    uint32_t result = new_texture(SISB__GL_RGBA8, w, h);
+
+    sisb_options o = sisb_default_options();
+    o.occlusionInAlpha = 1;
+    expect(sisb_gpu_set_heights(gpu, heights, w, h) && sisb_gpu_ssbump_texture(gpu, result, &o), "bake heights from memory");
+    read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromMemory);
+    expect(sisb_gpu_set_heights_texture(gpu, in) && !sisb_gpu_error(gpu)[0], "set heights from a texture");
+    expect(sisb_gpu_ssbump_texture(gpu, result, &o), "bake heights from a texture");
+    read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromTexture);
+    expect(!memcmp(fromMemory, fromTexture, count * 4), "heights from a texture bake the same map");
+
+    // The kept heights are a copy
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, in);
+    gpu->gl_TexSubImage2D(SISB__GL_TEXTURE_2D, 0, 0, 0, w, h, SISB__GL_RED, SISB__GL_FLOAT, blurred);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
+    expect(sisb_gpu_ssbump_texture(gpu, result, &o), "bake after the texture changed");
+    read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromTexture);
+    expect(!memcmp(fromMemory, fromTexture, count * 4), "changing the texture does not change the heights");
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, in);
+    gpu->gl_TexSubImage2D(SISB__GL_TEXTURE_2D, 0, 0, 0, w, h, SISB__GL_RED, SISB__GL_FLOAT, heights);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
+
+    // The blur, against the CPU version. A radius of 1 is a single box, and 200 is wider than fits.
+    static const float radii[] = {1.0f, 3.0f, 17.5f, 200.0f};
+    for (int32_t i = 0; i < 8; ++i) {
+        float radius = radii[i / 2];
+        sisb_edge_mode edge = i % 2 ? sisb_edge_wrap : sisb_edge_clamp;
+        memcpy(blurred, heights, count * sizeof(float));
+        sisb_blur_height_map(blurred, NULL, w, h, radius, edge);
+        expect(sisb_gpu_blur_height_map_texture(gpu, in, out, radius, edge), "blur a texture");
+        read_texture(out, SISB__GL_RED, SISB__GL_FLOAT, read);
+        expect(largest_height_difference(blurred, read, count) < 1e-5f, "blurred texture is the same as the CPU version");
+        read_texture(in, SISB__GL_RED, SISB__GL_FLOAT, read);
+        expect(!memcmp(read, heights, count * sizeof(float)), "the blur leaves its input alone");
+
+        // In place, and then baked
+        uint32_t same = new_height_texture(heights, w, h);
+        float *inPlace = (float *)new_pixels(w, h);
+        expect(sisb_gpu_blur_height_map_texture(gpu, same, same, radius, edge), "blur a texture in place");
+        read_texture(out, SISB__GL_RED, SISB__GL_FLOAT, read);
+        read_texture(same, SISB__GL_RED, SISB__GL_FLOAT, inPlace);
+        expect(!memcmp(read, inPlace, count * sizeof(float)), "the blur in place is the same");
+        expect(sisb_gpu_ssbump_texture(gpu, result, &o), "bake after a blur");
+        read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromTexture);
+        expect(!memcmp(fromMemory, fromTexture, count * 4), "the blur does not change the kept heights");
+
+        sisb_options b = o;
+        b.edge = edge;
+        b.blurRadius = radius;
+        uint32_t *expected = sisb_ssbump_from_heights(heights, w, h, &b);
+        b.blurRadius = 0.0f;
+        expect(sisb_gpu_set_heights_texture(gpu, same) && sisb_gpu_ssbump_texture(gpu, result, &b), "bake a blurred texture");
+        read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromTexture);
+        expect(expected && largest_difference(expected, fromTexture, count) <= 2, "blurred texture bakes like the CPU version");
+        expect(sisb_gpu_set_heights_texture(gpu, in), "set the heights again");
+        test_free(expected);
+        free(inPlace);
+        gpu->gl_DeleteTextures(1, &same);
+    }
+
+    // Nothing to blur is a copy
+    memset(read, 0, count * sizeof(float));
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, out);
+    gpu->gl_TexSubImage2D(SISB__GL_TEXTURE_2D, 0, 0, 0, w, h, SISB__GL_RED, SISB__GL_FLOAT, read);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
+    expect(sisb_gpu_blur_height_map_texture(gpu, in, out, 0.5f, sisb_edge_clamp), "blur with a radius below 1");
+    read_texture(out, SISB__GL_RED, SISB__GL_FLOAT, read);
+    expect(!memcmp(read, heights, count * sizeof(float)), "a radius below 1 copies the heights");
+    expect(sisb_gpu_blur_height_map_texture(gpu, in, in, 0.0f, sisb_edge_wrap), "no blur in place");
+    read_texture(in, SISB__GL_RED, SISB__GL_FLOAT, read);
+    expect(!memcmp(read, heights, count * sizeof(float)), "no blur in place changes nothing");
+
+    // An 8 bit texture is read like the red of an image
+    uint32_t *image = (uint32_t *)new_pixels(w, h);
+    for (size_t i = 0; i < count; ++i) {
+        image[i] = (uint32_t)random_int(0, 0xFFFF) << 16 | (uint32_t)random_int(0, 0xFFFF);
+    }
+    uint32_t colors = new_texture(SISB__GL_RGBA8, w, h);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, colors);
+    gpu->gl_TexSubImage2D(SISB__GL_TEXTURE_2D, 0, 0, 0, w, h, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, image);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
+    o.heightSource = sisb_height_red;
+    uint32_t *expected = sisb_ssbump(image, w, h, &o);
+    expect(sisb_gpu_set_heights_texture(gpu, colors) && sisb_gpu_ssbump_texture(gpu, result, &o), "heights from an 8 bit texture");
+    read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromTexture);
+    expect(expected && largest_difference(expected, fromTexture, count) <= 2, "8 bit texture bakes like the CPU version");
+    expect(sisb_gpu_blur_height_map_texture(gpu, colors, out, 4.0f, sisb_edge_wrap), "blur from an 8 bit texture");
+    test_free(expected);
+
+    uint32_t smaller = new_texture(SISB__GL_R32F, w - 1, h);
+    uint32_t integers = new_texture(SISB__GL_R32UI, w, h);
+    uint32_t cube = 0;
+    gpu->gl_GenTextures(1, &cube);
+    gpu->gl_BindTexture(0x8513, cube); // GL_TEXTURE_CUBE_MAP
+    gpu->gl_BindTexture(0x8513, 0);
+    expect(!sisb_gpu_blur_height_map_texture(gpu, in, smaller, 2.0f, sisb_edge_clamp) && sisb_gpu_error(gpu)[0], "wrong size of output");
+    expect(!sisb_gpu_blur_height_map_texture(gpu, in, colors, 2.0f, sisb_edge_clamp), "wrong format of output");
+    expect(!sisb_gpu_blur_height_map_texture(gpu, in, 0, 2.0f, sisb_edge_clamp), "no output");
+    expect(!sisb_gpu_blur_height_map_texture(gpu, integers, out, 2.0f, sisb_edge_clamp), "blur from integers");
+    expect(!sisb_gpu_blur_height_map_texture(gpu, cube, out, 2.0f, sisb_edge_clamp), "blur from the wrong kind of texture");
+    expect(!sisb_gpu_blur_height_map_texture(gpu, in, out, 2.0f, (sisb_edge_mode)7) && sisb_gpu_error(gpu)[0], "blur with a bad edge");
+    expect(sisb_gpu_ssbump_texture(gpu, result, NULL), "a failed blur keeps the heights");
+    expect(!sisb_gpu_set_heights_texture(gpu, integers) && sisb_gpu_error(gpu)[0], "heights from integers");
+    expect(!sisb_gpu_ssbump_texture(gpu, result, NULL), "no heights after a failure");
+    expect(!sisb_gpu_set_heights_texture(gpu, cube) && !sisb_gpu_set_heights_texture(gpu, 0), "heights from no 2D texture");
+    expect(!gpu->gl_GetError(), "no errors left behind");
+    expect(sisb_gpu_set_heights_texture(gpu, smaller) && !sisb_gpu_ssbump_texture(gpu, result, NULL), "heights of another size");
+
+    uint32_t textures[] = {in, out, result, colors, smaller, integers, cube};
+    gpu->gl_DeleteTextures(7, textures);
+    free(heights);
+    free(blurred);
+    free(read);
+    free(fromMemory);
+    free(fromTexture);
+    free(image);
+}
+
 // Sets everything that the header touches to something unusual, and expects to find it again
 static void
 check_state(void)
@@ -392,6 +551,7 @@ check_state(void)
     int32_t w = 40, h = 30;
     float *heights = make_heights(w, h, 0);
     uint32_t *expected = sisb_gpu_ssbump_from_heights(gpu, heights, w, h, NULL);
+    uint32_t source = new_height_texture(heights, w, h);
     uint32_t mine[2], samplers[2], buffers[4];
     mine[0] = new_texture(SISB__GL_RGBA8, 8, 8);
     mine[1] = new_texture(SISB__GL_RGBA8, 8, 8);
@@ -434,6 +594,9 @@ check_state(void)
     o.blurRadius = 2.0f;
     o.occlusionInAlpha = 1;
     o.occlusionMap = heights;
+    expect(sisb_gpu_blur_height_map_texture(gpu, source, source, 3.0f, sisb_edge_wrap), "blur with unusual state");
+    expect(sisb_gpu_blur_height_map_texture(gpu, source, source, 0.0f, sisb_edge_wrap), "copy with unusual state");
+    expect(sisb_gpu_set_heights_texture(gpu, source), "heights from a texture with unusual state");
     uint32_t *other = sisb_gpu_ssbump(gpu, (const uint32_t *)(const void *)heights, w, h, &o);
     uint32_t *result = sisb_gpu_ssbump_from_heights(gpu, heights, w, h, NULL);
     expect(!gpu->gl_GetError(), "no errors while it puts the state back");
@@ -453,6 +616,7 @@ check_state(void)
     gpu->gl_UseProgram(0);
     gpu->gl_DeleteProgram(program);
     gpu->gl_DeleteTextures(2, mine);
+    gpu->gl_DeleteTextures(1, &source);
     gpu->gl_DeleteBuffers(4, buffers);
     for (uint32_t i = 0; i < 2; ++i) {
         gpu->gl_BindSampler(i, 0);
@@ -554,6 +718,7 @@ main(int argc, char **argv)
     check_tasks();
     check_images();
     check_texture();
+    check_height_texture();
     check_state();
     check_failures();
     sisb_gpu_destroy(gpu);
