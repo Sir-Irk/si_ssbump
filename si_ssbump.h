@@ -32,6 +32,7 @@
  *
  *
  * Changelog:
+ *     1.3.1 Cleaned up the internal code. The API and the output are the same as in 1.3.
  *     1.3 Added occlusionInColors to bake ambient occlusion into red, green and blue, and occlusionMap to use your own.
  *     1.2 Added occlusionStrength, occlusionRadius, occlusionDirections and occlusionSamples to control the ambient occlusion.
  *     1.1 Added the shadowMode option, which can match the shadows of Valve's height2ssbump.
@@ -43,6 +44,7 @@
 #define SI_SSBUMP_H
 
 // From 1.0, a new major version can break existing code and a new minor version only adds to it.
+// Releases like 1.3.1 change neither the API nor these numbers.
 #define SISB_VERSION_MAJOR 1
 #define SISB_VERSION_MINOR 3
 
