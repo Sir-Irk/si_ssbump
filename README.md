@@ -173,11 +173,11 @@ This was compared with the version of the tool from Portal 2. Some differences r
 
 `si_ssbump_gpu.h` bakes the same maps with OpenGL 4.3 compute shaders. It takes the same options, and the results are normally within 1 or 2 out of 255 of the CPU version. You only need it if you want it: `si_ssbump.h` has no OpenGL in it.
 
-Copy both headers into your project, and include this one:
+Copy **BOTH** headers into your project, and include this one:
 
 ```C
 #define SI_SSBUMP_GPU_IMPLEMENTATION // In one file only. Also turns on the implementation of si_ssbump.h
-#include "si_ssbump_gpu.h"
+#include "si_ssbump_gpu.h" //you don't need to #include si_ssbump.h
 
 // With an OpenGL 4.3 context current. This is for GLFW, and other libraries have a function like it
 const char *error;
