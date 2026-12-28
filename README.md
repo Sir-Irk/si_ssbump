@@ -213,7 +213,7 @@ Compile with optimizations. SSE2 is used by default on x86, and AVX2 (`-mavx2`, 
 | --- | --- | --- | --- |
 | Defaults | 0.47 s | 0.33 s | 9 ms |
 | `occlusionInAlpha` | 0.72 s | 0.47 s | 9 ms |
-| and `occlusionRadius` 32 | 2.79 s | 1.55 s | 14 ms |
+| and `occlusionRadius` 32 | 2.79 s | 1.55 s | 15 ms |
 | and 8 occlusion directions and samples | 1.12 s | 0.68 s | 10 ms |
 | Defaults with `sisb_search_samples` | 0.87 s | 0.49 s | 4 ms |
 
