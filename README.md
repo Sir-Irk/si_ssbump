@@ -17,6 +17,7 @@ Features:
  - Ambient occlusion in the alpha channel or baked into the colors, with its own strength, radius and quality
  - Can bake in an ambient occlusion map that you already have
  - Wrap-around edges for textures that tile
+ - Shadows have no distance limit, so deep maps and tall walls come out right
  - No random rays, so no noise
  - A mode that matches the shadows of Valve's `height2ssbump`
  - SSE2 and AVX2 code paths, with a scalar fallback for other CPUs
@@ -135,7 +136,7 @@ The shadows are soft and approximate, because only three directions are stored. 
 
 ### Ambient occlusion
 
-Set `occlusionInAlpha` to write ambient occlusion to alpha. By default it searches the same area as the shadows. `occlusionStrength` and `occlusionRadius` change how dark it is and how far it reaches, without changing the shadows in red, green and blue:
+Set `occlusionInAlpha` to write ambient occlusion to alpha. By default it has no distance limit, like the shadows. `occlusionStrength` and `occlusionRadius` change how dark it is and how far it reaches, without changing the shadows in red, green and blue:
 
 ```C
 options.occlusionInAlpha = 1;
@@ -154,7 +155,7 @@ options.occlusionMap = occlusion; // Leave this out to use the ambient occlusion
 
 The shadows already block some of the same light, so this darkens low areas twice. If that is too dark, lower `shadow` or `occlusionStrength`.
 
-This library does not cast rays, so there is no ray count. `occlusionDirections` and `occlusionSamples` take its place. [API.md](API.md#options) explains them.
+This library does not cast rays, so there is no ray count. `occlusionDirections` takes its place, and with a radius `occlusionSamples` too. [API.md](API.md#options) explains them.
 
 ### Matching Valve's height2ssbump
 
@@ -167,11 +168,13 @@ options.edge = sisb_edge_wrap;            // Valve's tool always wraps
 options.heightSource = sisb_height_alpha; // Valve's tool reads heights from alpha
 ```
 
+This mode still finds its shadows with `samples` and `maxDistance`, like every bake before version 2.0.
+
 This was compared with the version of the tool from Portal 2. Some differences remain. Valve's output is shifted half a pixel up and to the left, has some noise because it casts a limited number of rays, and keeps the heights in alpha. This library lines up with the height map, and its alpha is 255 or ambient occlusion. Valve's smoothing filter (`-f`) is not included either.
 
 ### Baking on the GPU
 
-`si_ssbump_gpu.h` bakes the same maps with OpenGL 4.3 compute shaders. It takes the same options, and the results are normally within 1 or 2 out of 255 of the CPU version. You only need it if you want it: `si_ssbump.h` has no OpenGL in it.
+`si_ssbump_gpu.h` bakes with OpenGL 4.3 compute shaders. It takes the same options, but it does not have the [new search](#quality-and-speed) of version 2.0 yet and always searches with samples. Its results are normally within 1 or 2 out of 255 of the CPU version with `options.search = sisb_search_samples`. You only need it if you want it: `si_ssbump.h` has no OpenGL in it.
 
 Copy **BOTH** headers into your project, and include this one:
 
@@ -196,22 +199,25 @@ sisb_gpu_ssbump_texture(gpu, texture, &options);
 
 There is nothing extra to link. If the linker says that functions like `sisb_ssbump` are defined more than once, remove `SI_SSBUMP_IMPLEMENTATION` from your other file.
 
-It is over a hundred times faster on the computer in [the table below](#quality-and-speed). macOS stops at OpenGL 4.1, so use the CPU version there. [API.md](API.md#baking-on-the-gpu) has the details.
+It is far faster than the CPU version, as [the table below](#quality-and-speed) shows. macOS stops at OpenGL 4.1, so use the CPU version there. [API.md](API.md#baking-on-the-gpu) has the details.
 
 ### Quality and speed
 
-`directions`, `samples` and `maxDistance` trade speed for accuracy. The defaults suit most textures. Tall vertical walls need more, for example 32 samples and a distance of 256.
+Shadows are found by following each direction across the whole image. That is exact along a direction, however far away the thing is that casts the shadow, so `directions` is the only option left that trades speed for accuracy. The default of 16 suits most textures. Around tall, thin things on flat ground the directions can show as faint rays, and 24 or 32 directions smooth those out for about 1.4 or 1.7 times the time.
+
+Versions before 2.0 checked `samples` heights along each direction, up to `maxDistance` pixels away, and missed the shadows of everything further away. `options.search = sisb_search_samples` still does that. It bakes the same pixels as 1.3.1 and needs much less memory. [API.md](API.md#searching-for-shadows) compares the two.
 
 Compile with optimizations. SSE2 is used by default on x86, and AVX2 (`-mavx2`, or `/arch:AVX2` with MSVC) is faster. These are times for a 2048x2048 height map:
 
 | Options | CPU, SSE2 | CPU, AVX2 | GPU |
 | --- | --- | --- | --- |
-| Defaults | 1.00 s | 0.69 s | 5 ms |
-| `occlusionInAlpha` | 1.20 s | 0.91 s | 5 ms |
-| and `occlusionRadius` 32 | 3.63 s | 2.25 s | 11 ms |
-| and 8 occlusion directions and samples | 1.80 s | 1.09 s | 6 ms |
+| Defaults | 0.47 s | 0.33 s | 5 ms |
+| `occlusionInAlpha` | 0.72 s | 0.47 s | 5 ms |
+| and `occlusionRadius` 32 | 2.79 s | 1.55 s | 11 ms |
+| and 8 occlusion directions and samples | 1.12 s | 0.68 s | 6 ms |
+| Defaults with `sisb_search_samples` | 0.87 s | 0.49 s | 5 ms |
 
-The CPU is one core of a Ryzen 5 5600X, and the GPU is a Radeon RX 6800 XT that bakes into a texture. Getting the result back into memory adds about 4 ms.
+The CPU is one core of a Ryzen 5 5600X, and the GPU is a Radeon RX 6800 XT that bakes into a texture. Getting the result back into memory adds about 4 ms. The GPU always searches with samples. On the CPU, the default search takes a third to a half longer for a height map with grain on every pixel.
 
 ### License
 

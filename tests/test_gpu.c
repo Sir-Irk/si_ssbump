@@ -38,6 +38,15 @@ test_free(void *ptr)
 #define SI_SSBUMP_GPU_IMPLEMENTATION
 #include "../si_ssbump_gpu.h"
 
+// The GPU version searches with samples, so that is what the CPU version has to do to compare the two
+static sisb_options
+default_options(void)
+{
+    sisb_options options = sisb_default_options();
+    options.search = sisb_search_samples;
+    return options;
+}
+
 // Makes a context without showing a window, and returns 0 if that fails
 #ifdef _WIN32
 static int
@@ -160,7 +169,10 @@ static int32_t worst = 0;
 static void
 compare(const char *what, const float *heights, int32_t w, int32_t h, const sisb_options *options)
 {
-    uint32_t *cpuOut = sisb_ssbump_from_heights(heights, w, h, options);
+    // NULL means the defaults, and the CPU version searches in another way with those
+    sisb_options samples = options ? *options : default_options();
+    samples.search = sisb_search_samples;
+    uint32_t *cpuOut = sisb_ssbump_from_heights(heights, w, h, &samples);
     uint32_t *gpuOut = sisb_gpu_ssbump_from_heights(gpu, heights, w, h, options);
     if (!cpuOut || !gpuOut) {
         ++failures;
@@ -184,7 +196,7 @@ check_options(void)
     for (int32_t kind = 0; kind < 4; ++kind) {
         float *heights = make_heights(w, h, kind);
         float *map = make_heights(w, h, 0);
-        sisb_options base = sisb_default_options();
+        sisb_options base = default_options();
         base.scale = 2.0f;
         base.occlusionInAlpha = 1;
         compare("default options", heights, w, h, NULL);
@@ -234,7 +246,7 @@ check_random(void)
         int32_t h = random_int(1, i % 11 ? 90 : 4);
         float *heights = make_heights(w, h, i % 5);
         float *map = make_heights(w, h, 0);
-        sisb_options o = sisb_default_options();
+        sisb_options o = default_options();
         o.scale = random_float(-5.0f, i % 13 ? 16.0f : 50.0f);
         o.blurRadius = random_int(0, 2) ? 0.0f : random_float(0.0f, 20.0f);
         o.shadow = random_float(0.0f, 1.3f);
@@ -265,14 +277,14 @@ static void
 check_tasks(void)
 {
     float *heights = make_heights(700, 600, 3);
-    sisb_options o = sisb_default_options();
+    sisb_options o = default_options();
     o.directions = 24;
     o.samples = 40;
     compare("a bake in tiles", heights, 700, 600, &o);
     free(heights);
 
     heights = make_heights(8200, 2100, 3);
-    o = sisb_default_options();
+    o = default_options();
     o.shadow = 0.0f;
     o.blurRadius = 30.0f;
     compare("a blur in parts", heights, 8200, 2100, &o);
@@ -288,7 +300,7 @@ check_images(void)
     for (size_t i = 0; i < count; ++i) {
         in[i] = (uint32_t)random_int(0, 0xFFFF) << 16 | (uint32_t)random_int(0, 0xFFFF);
     }
-    sisb_options o = sisb_default_options();
+    sisb_options o = default_options();
     static const sisb_height_source sources[] = {sisb_height_luminance, sisb_height_red, sisb_height_alpha};
     for (int32_t i = 0; i < 3; ++i) {
         o.heightSource = sources[i];
@@ -332,7 +344,7 @@ check_texture(void)
     uint32_t texture = new_texture(SISB__GL_RGBA8, w, h);
 
     expect(sisb_gpu_set_heights(gpu, heights, w, h), "set heights");
-    sisb_options o = sisb_default_options();
+    sisb_options o = default_options();
     for (int32_t i = 0; i < 4; ++i) {
         o.scale = 1.0f + (float)i;
         o.blurRadius = i == 1 ? 4.0f : 0.0f; // Must not change the heights that are kept
@@ -347,7 +359,7 @@ check_texture(void)
     for (size_t i = 0; i < count; ++i) {
         in[i] = (uint32_t)random_int(0, 255) << 24;
     }
-    o = sisb_default_options();
+    o = default_options();
     o.heightSource = sisb_height_alpha;
     uint32_t *expected = sisb_ssbump(in, w, h, &o);
     expect(sisb_gpu_set_image(gpu, in, w, h, sisb_height_alpha) && sisb_gpu_ssbump_texture(gpu, texture, NULL), "set image");
@@ -423,7 +435,7 @@ check_height_texture(void)
     uint32_t out = new_height_texture(heights, w, h);
     uint32_t result = new_texture(SISB__GL_RGBA8, w, h);
 
-    sisb_options o = sisb_default_options();
+    sisb_options o = default_options();
     o.occlusionInAlpha = 1;
     expect(sisb_gpu_set_heights(gpu, heights, w, h) && sisb_gpu_ssbump_texture(gpu, result, &o), "bake heights from memory");
     read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromMemory);
@@ -590,7 +602,7 @@ check_state(void)
     sisb__gpu_state before, after;
     sisb__gpu_begin(gpu, &before);
     sisb__gpu_end(gpu, &before);
-    sisb_options o = sisb_default_options();
+    sisb_options o = default_options();
     o.blurRadius = 2.0f;
     o.occlusionInAlpha = 1;
     o.occlusionMap = heights;
@@ -635,7 +647,7 @@ check_failures(void)
     uint32_t in[4] = {0, 0xFFu, 0xFFFFu, 0xFFFFFFu};
     uint32_t out[4];
     float heights[4] = {0.0f, 1.0f, 0.5f, 0.0f};
-    sisb_options good = sisb_default_options();
+    sisb_options good = default_options();
     sisb_options o;
 
     expect(!sisb_gpu_ssbump(gpu, in, 0, 2, NULL) && !sisb_gpu_ssbump_buffer(gpu, in, out, 2, -1, NULL), "bad size");

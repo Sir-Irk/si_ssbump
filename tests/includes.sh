@@ -73,9 +73,9 @@ $CC -Wall -Wextra -Werror -I "$root" implementation.c main.c -o main -lm && ./ma
 mkdir alone old
 cp "$root/si_ssbump_gpu.h" alone
 cp "$root/si_ssbump_gpu.h" old
-sed 's/^#define SISB_VERSION_MINOR .*/#define SISB_VERSION_MINOR 2/' "$root/si_ssbump.h" > old/si_ssbump.h
+sed 's/^#define SISB_VERSION_MAJOR .*/#define SISB_VERSION_MAJOR 1/' "$root/si_ssbump.h" > old/si_ssbump.h
 stops "si_ssbump.h is missing" "also needs si_ssbump.h" alone
-stops "si_ssbump.h is too old" "needs si_ssbump.h 1.3" old
+stops "si_ssbump.h is too old" "needs si_ssbump.h 2.0" old
 
 if [ "$failures" -gt 0 ]; then
     echo "FAILED"

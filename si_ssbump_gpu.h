@@ -3,8 +3,9 @@
 /***************************************************************************
  * The GPU version of Sir Irk's self-shadowing bump map (SSBUMP) baker
  *
- * Bakes the same maps as si_ssbump.h, with OpenGL 4.3 compute shaders. It takes the same options, and the results are
- * normally within 1 or 2 out of 255 of the CPU version. This is a separate file, so si_ssbump.h has nothing to do with OpenGL.
+ * Bakes the same maps as si_ssbump.h does with sisb_search_samples, with OpenGL 4.3 compute shaders. It takes the same options
+ * and always searches with samples, whatever "search" says. The results are normally within 1 or 2 out of 255 of the CPU
+ * version with that search. This is a separate file, so si_ssbump.h has nothing to do with OpenGL.
  *
  * Basic use:
  *     Put si_ssbump.h in the same folder, and #define SI_SSBUMP_GPU_IMPLEMENTATION in one file before including this header to
@@ -32,6 +33,7 @@
  *
  *
  * Changelog:
+ *     1.2 For si_ssbump.h 2.0. Does not have its new search yet, and keeps searching with samples.
  *     1.1 Added sisb_gpu_set_heights_texture and sisb_gpu_blur_height_map_texture, for heights that are already on the GPU.
  *     1.0 First public version.
  *
@@ -49,12 +51,12 @@
 #include "si_ssbump.h"
 #endif
 
-#if SISB_VERSION_MAJOR != 1 || SISB_VERSION_MINOR < 3
-#error "si_ssbump_gpu.h needs si_ssbump.h 1.3 or a newer 1.x"
+#if SISB_VERSION_MAJOR != 2
+#error "si_ssbump_gpu.h needs si_ssbump.h 2.0 or a newer 2.x"
 #endif
 
 #define SISB_GPU_VERSION_MAJOR 1
-#define SISB_GPU_VERSION_MINOR 1
+#define SISB_GPU_VERSION_MINOR 2
 
 #ifdef __cplusplus
 extern "C" {

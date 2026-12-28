@@ -35,31 +35,45 @@ Always start from `sisb_default_options()` and change what you need. A zeroed st
 | `shadow` | `1` | Strength of the shadows, from 0 to 1. 0 gives the same light as a normal map |
 | `brightness` | `1` | Multiplies red, green and blue. At 1, a flat surface is 147 in each. At 0.57735 they add up to 1, for shaders that add up three lightmaps directly |
 | `directions` | `16` | Directions to search for shadows around each pixel. At least 1 |
-| `samples` | `16` | Heights to check along each direction. At least 1 |
-| `maxDistance` | `128` | How far away something can cast a shadow, in pixels. At least 1 |
+| `samples` | `16` | Heights to check along each direction. At least 1. Only for a [search with samples](#searching-for-shadows) |
+| `maxDistance` | `128` | How far away something can cast a shadow, in pixels. At least 1. Only for a search with samples |
 | `heightSource` | `sisb_height_luminance` | Where an 8 bit image keeps its heights. `sisb_height_red` and `sisb_height_alpha` read one channel. Not used with float heights |
 | `edge` | `sisb_edge_clamp` | What lies past the border. Use `sisb_edge_wrap` for textures that tile |
 | `occlusionInAlpha` | `0` | Set to 1 to write ambient occlusion to alpha, which is 255 otherwise |
 | `flipY` | `0` | Set to 1 to swap green and blue, for textures with y pointing up |
 | `shadowMode` | `sisb_shadow_diffuse` | How light from low angles counts. `sisb_shadow_diffuse` counts it less, like a real matte surface. `sisb_shadow_valve` counts every angle the same, like Valve's `height2ssbump`, which gives darker and wider shadows. Does not change ambient occlusion |
 | `occlusionStrength` | `1` | Strength of the ambient occlusion. 0 is none, and above 1 makes it darker. It is a power, so 2 squares the occlusion and open areas stay white |
-| `occlusionRadius` | `0` | Occlusion gets weaker with distance and is gone this many pixels away. 0 uses `maxDistance`, without the fade |
+| `occlusionRadius` | `0` | Occlusion gets weaker with distance and is gone this many pixels away. 0 is without the fade |
 | `occlusionDirections` | `0` | Directions to search for ambient occlusion around each pixel. 0 uses `directions` |
-| `occlusionSamples` | `0` | Heights to check along each of those directions. 0 uses `samples` |
+| `occlusionSamples` | `0` | Heights to check along each of those directions. 0 uses `samples`. Only for a search with samples |
 | `occlusionInColors` | `0` | Set to 1 to multiply red, green and blue by the ambient occlusion, for shaders that do not read it from alpha |
 | `occlusionMap` | `NULL` | Your own ambient occlusion, as `w * h` floats from 0 for none of the light to 1 for all of it. `NULL` finds it from the heights |
+| `search` | `sisb_search_sweep` | How shadows and ambient occlusion find what blocks the light. `sisb_search_sweep` has no distance limit. `sisb_search_samples` is the search of versions before 2.0. See [Searching for shadows](#searching-for-shadows) |
 
 The `occlusion` options do nothing unless `occlusionInAlpha` or `occlusionInColors` is set. Red, green and blue only change with `occlusionInColors`.
 
-Setting `occlusionRadius`, `occlusionDirections` or `occlusionSamples` makes baking slower, because ambient occlusion then needs a search of its own. The radius costs the most. With an `occlusionMap` there is no search, so these three do nothing. `occlusionStrength` still works.
+Setting `occlusionRadius` or `occlusionDirections` makes baking slower, because ambient occlusion then needs a search of its own. So does `occlusionSamples` in a search with samples. The radius costs the most. With an `occlusionMap` there is no search, so these three do nothing. `occlusionStrength` still works.
 
 The shadows in red, green and blue already block some of the same light as ambient occlusion, so `occlusionInColors` darkens low areas twice. If that is too dark, lower `shadow` or `occlusionStrength`. With `shadow` at 0, the colors are the light of a normal map times the ambient occlusion, and nothing counts twice. With both `occlusionInColors` and `occlusionInAlpha`, do not multiply by alpha in your shader as well.
 
 `sisb_height_map_buffer` also converts an 8 bit ambient occlusion map to floats. Use `sisb_height_red`, which works for grey images and for packed textures with ambient occlusion in red.
 
+## Searching for shadows
+
+`sisb_search_sweep` is the default since 2.0. It goes over the image once for each direction and keeps the heights that can still block light further on. Every pixel gets its exact horizon that way, however far away the thing is that casts the shadow. `directions` is its only quality option. It does not use `samples`, `maxDistance` and `occlusionSamples`.
+
+`sisb_search_samples` is the search of versions before 2.0, and bakes the same pixels as 1.3.1. It checks `samples` heights along each direction, up to `maxDistance` away. Shadows from further away are missing, which makes deep maps and the ground below tall walls too bright. Use it to keep the look of textures that you baked before, or when memory is short.
+
+- **Always with samples:** the shadows of `sisb_shadow_valve`, and ambient occlusion with an `occlusionRadius` above 0. They are the same as in 1.3.1, whatever `search` says.
+- **Different output:** next to 1.3.1, the sweep makes deep areas darker. Slopes get a little darker too, because ground far away now blocks light from below the horizontal. A slope of 45 degrees that faces away from the red light goes from 178 to 163 in green and blue.
+- **Memory:** while it bakes, the sweep allocates up to 24 bytes for each pixel: 12 for the light, 4 for a turned copy of the heights, 4 for ambient occlusion and 4 for a negative `scale`. With the default options that is 16 bytes, or about 270 MB for 4096x4096. A search with samples only allocates a few rows.
+- **Threads:** `sisb_ssbump_rows_buffer` bakes the same pixels as a whole bake with both searches. With the sweep, every call also has to follow the heights around its rows and makes its own copy of them, so 4 threads are only 2 to 2.5 times as fast as one. With samples, the time splits evenly.
+- **Tiling:** with `sisb_edge_wrap` the result tiles without a seam. If you shift a tiling height map and bake it again, the sweep does not give exactly the shifted pixels. They differ by up to 2 out of 255 on smooth maps, and by more where single pixels stick out. A search with samples gives the same pixels.
+- **Size:** the sweep fails for images with more than 16,777,216 pixels on a side.
+
 ## Baking on the GPU
 
-These are in `si_ssbump_gpu.h`, which includes `si_ssbump.h` and needs it in the same folder.
+These are in `si_ssbump_gpu.h`, which includes `si_ssbump.h` and needs it in the same folder. It does not have the sweep yet and always searches with samples, whatever `search` says. Its results are normally within 1 or 2 out of 255 of the CPU version with `sisb_search_samples`.
 
 ```C
 // "loader" returns the address of an OpenGL function, like glfwGetProcAddress or SDL_GL_GetProcAddress.

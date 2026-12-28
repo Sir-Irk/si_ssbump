@@ -206,9 +206,7 @@ make_textures(GLuint *textures)
 
         sisb_options options = sisb_default_options();
         options.scale = 30.0f;         // 240 pixels deep
-        options.directions = 32;       // Tall rocks need finer settings than the defaults
-        options.samples = 48;
-        options.maxDistance = 384;
+        options.directions = 32;       // Long shadows are smoother with more directions than the default
         options.edge = sisb_edge_wrap; // The texture tiles
         options.occlusionInAlpha = 1;
         ssbump = sisb_ssbump_from_heights(heights, TEXTURE_SIZE, TEXTURE_SIZE, &options);

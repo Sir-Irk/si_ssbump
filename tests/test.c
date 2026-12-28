@@ -117,28 +117,44 @@ check_known_values(void)
     expect(near_rgb(out[0], 85, 85, 85, 0), "flat is 85 at brightness 0.577");
     free(out);
 
-    // A ramp that rises 1 pixel per pixel to the right has the normal (-1, 0, 1) / sqrt(2) and nothing to shadow it.
+    // A ramp that rises 1 pixel per pixel to the right has the normal (-1, 0, 1) / sqrt(2).
     // Red: (0.57735 - 0.81650) / sqrt(2) < 0. Green and blue: (0.57735 + 0.40825) / sqrt(2) = 0.69692, or 178.
+    // A search that stops after 8 pixels finds nothing in the way of that. The sweep has no such limit. Past the border the
+    // ground is level forever, so no light comes from below the horizontal, which the ramp would otherwise get from the left.
+    // Summed over the sphere, apart from the library, that is 8.2% of the light of green and blue, which leaves 163.
     o = sisb_default_options();
     float *ramp = new_floats(n, n);
     for (int32_t i = 0; i < n * n; ++i) {
         ramp[i] = (float)(i % n) / 8.0f;
     }
+    out = bake(ramp, n, n, &o);
+    expect(near_rgb(out[16 * n + 16], 0, 163, 163, 1), "ramp to the right");
+    free(out);
+    o.search = sisb_search_samples;
     o.maxDistance = 8;
     out = bake(ramp, n, n, &o);
-    expect(near_rgb(out[16 * n + 16], 0, 178, 178, 1), "ramp to the right");
+    expect(near_rgb(out[16 * n + 16], 0, 178, 178, 1), "ramp to the right, searched for 8 pixels");
     free(out);
 
     // Rising down the image: (0, -1, 1) / sqrt(2). Red 0.40825 or 104, green < 0, blue 0.90825 or 232.
+    // Without the light from below the horizontal, red keeps 95.1% of that and blue 89.2%: 99 and 207.
     for (int32_t i = 0; i < n * n; ++i) {
         ramp[i] = (float)(i / n) / 8.0f;
     }
     out = bake(ramp, n, n, &o);
-    expect(near_rgb(out[16 * n + 16], 104, 0, 232, 1), "ramp down the image");
+    expect(near_rgb(out[16 * n + 16], 104, 0, 232, 1), "ramp down the image, searched for 8 pixels");
     free(out);
     o.flipY = 1;
     out = bake(ramp, n, n, &o);
-    expect(near_rgb(out[16 * n + 16], 104, 232, 0, 1), "flipY swaps green and blue");
+    expect(near_rgb(out[16 * n + 16], 104, 232, 0, 1), "flipY swaps green and blue, searched for 8 pixels");
+    free(out);
+    o = sisb_default_options();
+    out = bake(ramp, n, n, &o);
+    expect(near_rgb(out[16 * n + 16], 99, 0, 207, 1), "ramp down the image");
+    free(out);
+    o.flipY = 1;
+    out = bake(ramp, n, n, &o);
+    expect(near_rgb(out[16 * n + 16], 99, 207, 0, 1), "flipY swaps green and blue");
     free(out);
     free(ramp);
 
@@ -165,6 +181,29 @@ check_known_values(void)
     free(out);
     free(cliff);
     free(flat);
+
+    // A straight cliff of 400 pixels, seen from 230 and from 100 pixels away. The sweep finds it at any distance. In the
+    // direction "a" from the one straight at it, the sky is hidden up to the slope 400 * cos(a) / distance. Summed over the sphere,
+    // apart from the library, that leaves 78.5, 131.8, 131.8 and 191.1 of 255, and 48.2, 115.9, 115.9 and 158.4.
+    int32_t w = 300, h = 9;
+    cliff = new_floats(w, h);
+    for (int32_t i = 0; i < w * h; ++i) {
+        cliff[i] = i % w >= 250 ? 1.0f : 0.0f;
+    }
+    o = sisb_default_options();
+    o.scale = 50.0f;
+    o.occlusionInAlpha = 1;
+    out = bake(cliff, w, h, &o);
+    p = out[4 * w + 20];
+    expect(near_rgb(p, 79, 132, 132, 3) && abs(channel(p, 3) - 191) <= 3, "a cliff 230 pixels away");
+    p = out[4 * w + 150];
+    expect(near_rgb(p, 48, 116, 116, 3) && abs(channel(p, 3) - 158) <= 3, "a cliff 100 pixels away");
+    free(out);
+    o.search = sisb_search_samples;
+    out = bake(cliff, w, h, &o);
+    expect(out[4 * w + 20] == 0xFF939393u, "samples stop at maxDistance");
+    free(out);
+    free(cliff);
 }
 
 static float
@@ -237,24 +276,32 @@ check_against_rays(void)
         }
     }
 
-    // Limits are RMS and worst errors in 8 bit levels
+    // Limits are RMS and worst errors in 8 bit levels. The sweep has no samples. Valve mode and an occlusion radius use samples
+    // with either search.
+    sisb_search_mode sweep = sisb_search_sweep, samples = sisb_search_samples;
     struct { const char *name; const float *heights; float scale, rms, worst;
-             int32_t directions, samples; sisb_shadow_mode mode; int32_t radius; } tests[] = {
-        {"smooth, defaults", smooth, 1.0f, 1.0f, 5.0f, 16, 16, sisb_shadow_diffuse, 0},
-        {"smooth and deep, defaults", smooth, 2.0f, 2.5f, 8.0f, 16, 16, sisb_shadow_diffuse, 0},
-        {"smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_diffuse, 0},
-        {"blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_diffuse, 0},
-        {"valve mode, smooth, defaults", smooth, 1.0f, 1.5f, 5.0f, 16, 16, sisb_shadow_valve, 0},
-        {"valve mode, smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_valve, 0},
-        {"valve mode, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_valve, 0},
-        {"occlusion radius, smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_diffuse, 12},
-        {"occlusion radius, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_valve, 12},
+             int32_t directions, samples; sisb_shadow_mode mode; int32_t radius; sisb_search_mode search; } tests[] = {
+        {"smooth, defaults", smooth, 1.0f, 0.7f, 2.5f, 16, 16, sisb_shadow_diffuse, 0, sweep},
+        {"smooth and deep, defaults", smooth, 2.0f, 1.2f, 5.0f, 16, 16, sisb_shadow_diffuse, 0, sweep},
+        {"smooth and deep, 64 directions", smooth, 2.0f, 0.7f, 2.5f, 64, 16, sisb_shadow_diffuse, 0, sweep},
+        {"blocks, 64 directions", blocks, 1.0f, 1.2f, 7.0f, 64, 16, sisb_shadow_diffuse, 0, sweep},
+        {"samples, smooth, defaults", smooth, 1.0f, 1.0f, 5.0f, 16, 16, sisb_shadow_diffuse, 0, samples},
+        {"samples, smooth and deep, defaults", smooth, 2.0f, 2.5f, 8.0f, 16, 16, sisb_shadow_diffuse, 0, samples},
+        {"samples, smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_diffuse, 0, samples},
+        {"samples, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_diffuse, 0, samples},
+        {"valve mode, smooth, defaults", smooth, 1.0f, 1.5f, 5.0f, 16, 16, sisb_shadow_valve, 0, sweep},
+        {"valve mode, smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_valve, 0, sweep},
+        {"valve mode, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_valve, 0, sweep},
+        {"samples, valve mode, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_valve, 0, samples},
+        {"occlusion radius, smooth and deep, fine settings", smooth, 2.0f, 1.0f, 4.0f, 64, 128, sisb_shadow_diffuse, 12, sweep},
+        {"occlusion radius, blocks, fine settings", blocks, 1.0f, 2.0f, 10.0f, 64, 128, sisb_shadow_valve, 12, sweep},
     };
     for (size_t t = 0; t < sizeof(tests) / sizeof(tests[0]); ++t) {
         sisb_options o = sisb_default_options();
         o.scale = tests[t].scale;
         o.directions = tests[t].directions;
         o.samples = tests[t].samples;
+        o.search = tests[t].search;
         o.edge = sisb_edge_wrap;
         o.occlusionInAlpha = 1;
         o.shadowMode = tests[t].mode;
@@ -301,11 +348,12 @@ check_occlusion_options(void)
 {
     int32_t n = 48;
     float *heights = make_noise(n, n, 2.0f);
-    for (int32_t mode = 0; mode < 2; ++mode) {
+    for (int32_t mode = 0; mode < 4; ++mode) {
         sisb_options o = sisb_default_options();
         o.scale = 2.0f;
         o.occlusionInAlpha = 1;
-        o.shadowMode = mode ? sisb_shadow_valve : sisb_shadow_diffuse;
+        o.shadowMode = mode & 1 ? sisb_shadow_valve : sisb_shadow_diffuse;
+        o.search = mode & 2 ? sisb_search_samples : sisb_search_sweep;
         uint32_t *normal = bake(heights, n, n, &o);
 
         // The same search written out in full changes nothing
@@ -332,7 +380,9 @@ check_occlusion_options(void)
                 differs = differs || out[i] != normal[i];
             }
             expect(ok, "occlusion search only changes alpha");
-            expect(differs, "occlusion search changes alpha");
+            // The sweep has no samples, so the second one changes nothing there
+            int changes = !(o.search == sisb_search_sweep && k == 1);
+            expect(differs == changes, changes ? "occlusion search changes alpha" : "the sweep does not use occlusionSamples");
             changed.shadow = 0.0f;
             uint32_t *unlit = bake(heights, n, n, &changed);
             for (int32_t i = 0; i < n * n; ++i) {
@@ -480,19 +530,25 @@ check_wrap(void)
     for (int32_t i = 0; i < w * h; ++i) {
         b[(i / w + sy) % h * w + (i % w + sx) % w] = a[i];
     }
-    sisb_options o = sisb_default_options();
-    o.edge = sisb_edge_wrap;
-    o.occlusionInAlpha = 1;
-    uint32_t *outA = bake(a, w, h, &o), *outB = bake(b, w, h, &o);
-    int ok = 1;
-    for (int32_t i = 0; i < w * h; ++i) {
-        ok = ok && same_within(&outA[i], &outB[(i / w + sy) % h * w + (i % w + sx) % w], 1, 1);
+    for (int32_t search = 0; search < 2; ++search) {
+        sisb_options o = sisb_default_options();
+        o.edge = sisb_edge_wrap;
+        o.occlusionInAlpha = 1;
+        o.search = search ? sisb_search_samples : sisb_search_sweep;
+        // The sweep follows lines that run between the pixels, and where they run depends on the place in the image. So
+        // moving a map also changes its output a little: by 2 levels at most on this smooth map.
+        int32_t slack = search ? 1 : 3;
+        uint32_t *outA = bake(a, w, h, &o), *outB = bake(b, w, h, &o);
+        int ok = 1;
+        for (int32_t i = 0; i < w * h; ++i) {
+            ok = ok && same_within(&outA[i], &outB[(i / w + sy) % h * w + (i % w + sx) % w], 1, slack);
+        }
+        expect(ok, search ? "wrapped output has no seam, with samples" : "wrapped output has no seam");
+        free(outA);
+        free(outB);
     }
-    expect(ok, "wrapped output has no seam");
     free(a);
     free(b);
-    free(outA);
-    free(outB);
 }
 
 static void
@@ -500,16 +556,17 @@ check_sizes(void)
 {
     static const int32_t sizes[] = {1, 2, 3, 5, 7, 8, 9, 17, 33};
     int32_t count = (int32_t)(sizeof(sizes) / sizeof(sizes[0]));
-    for (int32_t i = 0; i < count * count * 2; ++i) {
+    for (int32_t i = 0; i < count * count * 4; ++i) {
         int32_t w = sizes[i % count], h = sizes[i / count % count];
         sisb_options o = sisb_default_options();
-        o.edge = i >= count * count ? sisb_edge_wrap : sisb_edge_clamp;
+        o.edge = i / (count * count) % 2 ? sisb_edge_wrap : sisb_edge_clamp;
+        o.search = i >= count * count * 2 ? sisb_search_samples : sisb_search_sweep;
         o.occlusionInAlpha = 1;
         o.directions = 7;
         o.samples = 9;
         if (i & 1) {
             o.occlusionStrength = 1.5f;
-            o.occlusionRadius = 20;
+            o.occlusionRadius = i & 2 ? 20 : 0;
             o.occlusionDirections = 5;
             o.occlusionSamples = 11;
         }
@@ -535,6 +592,36 @@ check_sizes(void)
         test_free(image);
         free(heights);
         free(map);
+        free(whole);
+        free(rows);
+    }
+}
+
+// Parts of any size, in any order, give the same pixels as the whole image
+static void
+check_parts(void)
+{
+    static const int32_t cuts[] = {0, 3, 11, 12, 20, 29};
+    int32_t count = (int32_t)(sizeof(cuts) / sizeof(cuts[0])) - 1;
+    for (int32_t i = 0; i < 16; ++i) {
+        int32_t w = i & 1 ? 29 : 37, h = 29;
+        sisb_options o = sisb_default_options();
+        o.edge = i & 2 ? sisb_edge_wrap : sisb_edge_clamp;
+        o.search = i & 4 ? sisb_search_samples : sisb_search_sweep;
+        o.scale = i & 8 ? -3.0f : 2.0f;
+        o.directions = i & 8 ? 9 : 16;
+        o.occlusionInAlpha = 1;
+        o.occlusionDirections = i & 1 ? 6 : 0;
+        float *heights = make_noise(w, h, 1.5f);
+        uint32_t *whole = bake(heights, w, h, &o);
+        uint32_t *rows = (uint32_t *)malloc((size_t)w * h * sizeof(uint32_t));
+        int ok = rows != NULL;
+        for (int32_t k = 0; ok && k < count; ++k) {
+            int32_t part = (k * 3 + i) % count; // Every part once, since 3 and the number of parts share no factor
+            ok = sisb_ssbump_rows_buffer(heights, rows, w, h, cuts[part], cuts[part + 1] - cuts[part], &o);
+        }
+        expect(ok && same_within(whole, rows, w * h, 0), "parts match the whole image");
+        free(heights);
         free(whole);
         free(rows);
     }
@@ -639,6 +726,219 @@ check_simd(void)
         }
     }
 }
+
+// The same for the row functions of the sweep
+static void
+check_sweep_rows(void)
+{
+    static const float steepness[] = {0.01f, 1.0f, 30.0f, 2.0f * SISB__MAX_SLOPE};
+    for (int32_t count = 1; count <= 3 * SISB__SIMD_WIDTH + 1; ++count) {
+        for (int32_t k = 0; k < 4; ++k) {
+            // Rows of "count" pixels. Tracks have one more value.
+            int32_t size = count + 1;
+            float relief = steepness[k];
+            float *noise = make_noise(size, 6, 0.0f);
+            const float *row = noise, *above = noise + size, *below = noise + 2 * size, *found = noise + 3 * size;
+            float *distances = copy_floats(noise + 4 * size, size);
+            for (int32_t i = 0; i < size; ++i) {
+                distances[i] = 1.0f + 20.0f * distances[i];
+            }
+            float *a[9], *b[9];
+            for (int32_t j = 0; j < 9; ++j) {
+                a[j] = new_floats(size, 1);
+                b[j] = new_floats(size, 1);
+            }
+
+            // Slopes, steps to the next pixels, track heights and distances are single operations, so they barely differ
+            for (int32_t edge = 0; edge < 2; ++edge) {
+                sisb_edge_mode mode = edge ? sisb_edge_wrap : sisb_edge_clamp;
+                sisb__slope_row(row, above, below, a[0], a[1], 0, count, count, relief, mode);
+                sisb__slope_row_simd(row, above, below, b[0], b[1], 0, count, count, relief, mode);
+                sisb__near_row(row, above, a[2], a[3], a[4], 0, count, count, relief, mode);
+                sisb__near_row_simd(row, above, b[2], b[3], b[4], 0, count, count, relief, mode);
+                sisb__track_row(row, a[5], 1, count, 0.3f, above[0], below[0]);
+                sisb__track_row_simd(row, b[5], 1, count, 0.3f, above[0], below[0]);
+                sisb__distance_row(distances, a[6], count, 30.0f);
+                sisb__distance_row_simd(distances, b[6], count, 30.0f);
+                int same = close_floats(a[5], b[5], size, 1e-6f);
+                for (int32_t j = 0; j < 7; ++j) {
+                    same = same && close_floats(a[j], b[j], count, 1e-6f);
+                }
+                expect(same, "SIMD slope, near, track and distance rows");
+            }
+
+            // The horizon of each pixel from what its two tracks found
+            sisb__mix mix = {0.3f * relief, 0.7f * relief, 0.6f, -0.8f, 0.6f, 0.8f};
+            sisb__lit_row lit = {row, found, distances, a[0], a[1], a[2], a[4]};
+            sisb__stage stageA = {a[5], a[6], a[7], a[8]}, stageB = {b[5], b[6], b[7], b[8]};
+            sisb__sweep_rise_row(&mix, &lit, &stageA, 0, count);
+            sisb__sweep_rise_row_simd(&mix, &lit, &stageB, 0, count);
+            // Two large terms can cancel out in the rise and in the slope, so their errors grow with the relief
+            float riseSlack = 1e-5f * sisb__max(1.0f, relief * 20.0f);
+            float slopeSlack = 1e-6f * sisb__max(1.0f, sisb__min(relief, SISB__MAX_SLOPE));
+            expect(close_floats(a[5], b[5], count, riseSlack) && close_floats(a[6], b[6], count, 1e-6f) &&
+                   close_floats(a[7], b[7], count, slopeSlack) && close_floats(a[8], b[8], count, riseSlack),
+                   "SIMD rise row of the sweep");
+
+            // The light above that horizon, and the light with nothing in the way. The same horizon for both versions.
+            float slack = 1e-5f * sisb__max(1.0f, sisb__min(relief, SISB__MAX_SLOPE) * 0.1f);
+            sisb__direction_light light, opposite;
+            sisb__plan_direction_light(&light, 0.6f, -0.8f);
+            sisb__plan_direction_light(&opposite, -0.6f, 0.8f);
+            for (int32_t kind = 0; kind < 4; ++kind) {
+                float *outA[3], *outB[3];
+                for (int32_t c = 0; c < 3; ++c) {
+                    outA[c] = copy_floats(row, count);
+                    outB[c] = copy_floats(row, count);
+                }
+                if (kind == 0) {
+                    sisb__sweep_light_row(&light, &stageA, outA, 0, count);
+                    sisb__sweep_light_row_simd(&light, &stageA, outB, 0, count);
+                } else if (kind == 1) {
+                    sisb__sweep_ambient_row(&stageA, outA[0], 0, count);
+                    sisb__sweep_ambient_row_simd(&stageA, outB[0], 0, count);
+                } else if (kind == 2) {
+                    sisb__all_ambient_row(a[0], a[1], outA[0], 0, count, 0.6f, -0.8f);
+                    sisb__all_ambient_row_simd(a[0], a[1], outB[0], 0, count, 0.6f, -0.8f);
+                } else {
+                    // Alone, and together with the opposite direction
+                    sisb__all_light_row(&light, NULL, a[0], a[1], a[2], a[3], outA, 0, count, 0.6f, -0.8f);
+                    sisb__all_light_row_simd(&light, NULL, a[0], a[1], b[2], b[3], outB, 0, count, 0.6f, -0.8f);
+                    sisb__all_light_row(&light, &opposite, a[0], a[1], a[2], a[3], outA, 0, count, 0.6f, -0.8f);
+                    sisb__all_light_row_simd(&light, &opposite, a[0], a[1], b[2], b[3], outB, 0, count, 0.6f, -0.8f);
+                }
+                int same = 1;
+                for (int32_t c = 0; c < 3; ++c) {
+                    same = same && close_floats(outA[c], outB[c], count, slack);
+                    free(outA[c]);
+                    free(outB[c]);
+                }
+                expect(same,
+                       kind == 0   ? "SIMD light row of the sweep"
+                       : kind == 3 ? "SIMD light row without a horizon"
+                                   : "SIMD ambient row of the sweep");
+            }
+            for (int32_t j = 0; j < 9; ++j) {
+                free(a[j]);
+                free(b[j]);
+            }
+            free(noise);
+            free(distances);
+        }
+    }
+
+    // Rows of a tile are added to columns of the sums. Only additions, so both versions give the same.
+    for (int32_t k = 0; k < 24; ++k) {
+        int32_t tileW = 5 + k * 3, imageW = SISB__TILE_ROWS + 7;
+        int32_t n0 = k % 5, n1 = SISB__TILE_ROWS - k % 3, y0 = k % 4, y1 = tileW - k % 2;
+        float *tile = make_noise(tileW, SISB__TILE_ROWS, 0.0f);
+        float *sumsA = make_noise(imageW, y1 - y0, 0.0f), *sumsB = copy_floats(sumsA, imageW * (y1 - y0));
+        sisb__add_tile(tile, sumsA, 3, n0, n1, y0, y1, tileW, imageW);
+        sisb__add_tile_simd(tile, sumsB, 3, n0, n1, y0, y1, tileW, imageW);
+        expect(memcmp(sumsA, sumsB, (size_t)imageW * (y1 - y0) * sizeof(float)) == 0, "SIMD tile");
+        free(tile);
+        free(sumsA);
+        free(sumsB);
+    }
+}
+
+// Hulls advance next to their scalar version. The heights and times are small whole numbers, which leave nothing to round, so
+// both must make the same choices and end up with the same points.
+static void
+check_sweep_hulls(void)
+{
+    enum { rows = 72, levelLimit = 96 };
+    sisb__lanes lanes;
+    sisb__lanes_init(&lanes);
+    for (int32_t count = 1; count <= 3 * SISB__SIMD_WIDTH + 1; ++count) {
+        // Room for a whole register of indices past the last hull
+        size_t room = (size_t)count + SISB__SIMD_WIDTH;
+        sisb__hulls hulls[2];
+        float *floats[2];
+        int32_t *ints[2];
+        sisb__point **levels[2];
+        int same = 1;
+        for (int32_t v = 0; v < 2; ++v) {
+            floats[v] = new_floats((int32_t)room * 7, 1);
+            ints[v] = (int32_t *)calloc(room * 3, sizeof(int32_t));
+            levels[v] = (sisb__point **)calloc(levelLimit, sizeof(sisb__point *));
+            if (!ints[v] || !levels[v]) exit(2);
+            hulls[v].h1 = floats[v];
+            hulls[v].h2 = floats[v] + room;
+            hulls[v].t2 = floats[v] + room * 2;
+            hulls[v].h3 = floats[v] + room * 3;
+            hulls[v].t3 = floats[v] + room * 4;
+            hulls[v].savedH = floats[v] + room * 5;
+            hulls[v].savedT = floats[v] + room * 6;
+            hulls[v].top = ints[v];
+            hulls[v].pushes = ints[v] + room;
+            hulls[v].refills = ints[v] + room * 2;
+            hulls[v].levels = levels[v];
+            hulls[v].levelCount = 0;
+            hulls[v].levelLimit = levelLimit;
+            hulls[v].deepest = 0;
+            hulls[v].stride = count;
+            hulls[v].lanes = &lanes;
+            same = same && sisb__hulls_reserve(&hulls[v], 1);
+            sisb__hulls_clear(&hulls[v], count, -1.0f);
+        }
+
+        float *heights = new_floats(count, 1);
+        uint32_t s = (uint32_t)count;
+        float last = -1.0f;
+        for (int32_t row = 0; row < rows && same; ++row) {
+            for (int32_t i = 0; i < count; ++i) {
+                s = s * 1664525u + 1013904223u;
+                uint32_t noise = (s >> 16) % (row % 7 == 3 ? 40u : 6u);
+                if (row >= 40 && row < 64 && i % 2 == 0) {
+                    // A dome, where every point stays on the hull, so that it grows deep
+                    heights[i] = (float)(600 - (row - 52) * (row - 52));
+                } else if (row == 66 && i % 4 == 0) {
+                    heights[i] = 2000.0f; // Higher than everything, which empties the hull
+                } else {
+                    heights[i] = (float)noise;
+                }
+            }
+            float t = (float)(row < 20 ? row : 2 * row - 20); // Later rows are further apart
+            same = sisb__hulls_reserve(&hulls[0], hulls[0].deepest + 1) && sisb__hulls_reserve(&hulls[1], hulls[1].deepest + 1);
+            if (!same) break;
+            sisb__hulls_advance(&hulls[0], heights, 0, count, t, last);
+            sisb__hulls_advance_simd(&hulls[1], heights, 0, count, t, last);
+            last = t;
+            same = hulls[0].deepest == hulls[1].deepest && memcmp(hulls[0].top, hulls[1].top, (size_t)count * sizeof(int32_t)) == 0;
+            for (int32_t j = 0; j < 5; ++j) {
+                same = same && memcmp(floats[0] + room * j, floats[1] + room * j, (size_t)count * sizeof(float)) == 0;
+            }
+        }
+        int deep = 0;
+        for (int32_t i = 0; i < count && same; ++i) {
+            for (int32_t n = 0; n < hulls[0].top[i]; ++n) {
+                same = same && hulls[0].levels[n][i].h == hulls[1].levels[n][i].h && hulls[0].levels[n][i].t == hulls[1].levels[n][i].t;
+            }
+        }
+        deep = hulls[0].deepest > SISB__LEVEL_BLOCK;
+        expect(same && deep, "SIMD hulls");
+
+        // The list of tracks that are higher than before
+        for (int32_t i = 0; i < count; ++i) {
+            s = s * 1664525u + 1013904223u;
+            heights[i] = (float)((s >> 16) % 6u);
+            hulls[0].savedH[i] = hulls[1].savedH[i] = (float)((s >> 8) % 6u);
+        }
+        int32_t foundA = sisb__records_row(&hulls[0], heights, 0, count, 0);
+        int32_t foundB = sisb__records_row_simd(&hulls[1], heights, 0, count, 0);
+        expect(foundA == foundB && memcmp(hulls[0].pushes, hulls[1].pushes, (size_t)foundA * sizeof(int32_t)) == 0 &&
+               memcmp(hulls[0].savedH, hulls[1].savedH, (size_t)count * sizeof(float)) == 0, "SIMD records row");
+
+        for (int32_t v = 0; v < 2; ++v) {
+            sisb__hulls_free(&hulls[v]);
+            free(floats[v]);
+            free(ints[v]);
+            free(levels[v]);
+        }
+        free(heights);
+    }
+}
 #endif
 
 static void
@@ -673,6 +973,8 @@ check_failures(void)
     expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "negative occlusion samples fail");
     o = good; o.shadowMode = (sisb_shadow_mode)2;
     expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "unknown shadow mode fails");
+    o = good; o.search = (sisb_search_mode)2;
+    expect(!sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "unknown search fails");
     expect(!sisb_ssbump_rows_buffer(heights, out, 2, 2, 1, 2, NULL) && !sisb_ssbump_rows_buffer(heights, out, 2, 2, -1, 1, NULL),
            "rows outside the image fail");
     expect(sisb_ssbump_rows_buffer(heights, out, 2, 2, 2, 0, NULL), "no rows is fine");
@@ -687,17 +989,45 @@ check_failures(void)
     o.occlusionSamples = INT32_MAX;
     o.occlusionDirections = 1;
     o.occlusionStrength = 1e38f;
-    static const float scales[] = {0.0f, -1.0f, 1e-30f, 1e10f, 1e38f, -1e38f};
+    static const float scales[] = {0.0f, -1.0f, 1e-30f, 1e10f, 1e38f, -1e38f, NAN, INFINITY};
+    o.search = sisb_search_samples; // Only this search uses the huge numbers for the shadows as well
     for (int32_t i = 0; i < 12; ++i) {
         o.scale = scales[i % 6];
         o.shadowMode = i < 6 ? sisb_shadow_diffuse : sisb_shadow_valve;
         o.edge = i & 1 ? sisb_edge_wrap : sisb_edge_clamp;
         expect(sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "extreme scale");
     }
+    // Both searches, also on a larger image, without the huge numbers of samples, which would take minutes there
+    float *noise = make_noise(9, 7, 0.0f);
+    uint32_t *noiseOut = (uint32_t *)malloc(9 * 7 * sizeof(uint32_t));
+    if (!noiseOut) exit(2);
+    for (int32_t i = 0; i < 64; ++i) {
+        o = good;
+        o.scale = scales[i % 8];
+        o.edge = i / 8 % 2 ? sisb_edge_wrap : sisb_edge_clamp;
+        o.shadowMode = i / 16 % 2 ? sisb_shadow_valve : sisb_shadow_diffuse;
+        o.search = i / 32 ? sisb_search_samples : sisb_search_sweep;
+        o.occlusionInAlpha = 1;
+        o.occlusionDirections = i % 3 * 5;
+        expect(sisb_ssbump_from_heights_buffer(heights, out, 2, 2, &o), "extreme scale with either search");
+        expect(sisb_ssbump_from_heights_buffer(noise, noiseOut, 9, 7, &o), "extreme scale on a larger image");
+    }
     float bad[4] = {NAN, INFINITY, -INFINITY, 0};
-    expect(sisb_ssbump_from_heights_buffer(bad, out, 2, 2, &good), "NaN and infinity");
-    o = good; o.shadowMode = sisb_shadow_valve;
-    expect(sisb_ssbump_from_heights_buffer(bad, out, 2, 2, &o), "NaN and infinity in valve mode");
+    for (int32_t i = 0; i < 8; ++i) {
+        o = good;
+        o.occlusionInAlpha = 1;
+        o.edge = i & 1 ? sisb_edge_wrap : sisb_edge_clamp;
+        o.shadowMode = i & 2 ? sisb_shadow_valve : sisb_shadow_diffuse;
+        o.search = i & 4 ? sisb_search_samples : sisb_search_sweep;
+        expect(sisb_ssbump_from_heights_buffer(bad, out, 2, 2, &o), "NaN and infinity");
+        // One bad height in a larger image
+        float kept = noise[i * 7];
+        noise[i * 7] = bad[i % 3];
+        expect(sisb_ssbump_from_heights_buffer(noise, noiseOut, 9, 7, &o), "NaN and infinity in a larger image");
+        noise[i * 7] = kept;
+    }
+    free(noise);
+    free(noiseOut);
 
     // Fail each allocation in turn
     o = good;
@@ -712,6 +1042,40 @@ check_failures(void)
     }
     allocsUntilFailure = -1;
     expect(total >= 4 && allocsLive == 0, "no leaks");
+
+    // The sweep allocates more as its hulls grow, and every point of a dome stays on a hull. Upside down it is a bowl, which
+    // goes through a copy of the heights.
+    enum { size = 40 };
+    float *dome = new_floats(size, size), *level = new_floats(size, size);
+    uint32_t *domeOut = (uint32_t *)malloc(size * size * sizeof(uint32_t));
+    if (!domeOut) exit(2);
+    for (int32_t i = 0; i < size * size; ++i) {
+        float dx = (float)(i % size) - 19.5f, dy = (float)(i / size) - 19.5f;
+        dome[i] = 1.0f - (dx * dx + dy * dy) / 800.0f;
+    }
+    for (int32_t k = 0; k < 4; ++k) {
+        o = good;
+        o.edge = k & 1 ? sisb_edge_wrap : sisb_edge_clamp;
+        o.scale = k & 2 ? -4.0f : 4.0f;
+        o.occlusionInAlpha = 1;
+        o.occlusionDirections = k & 2 ? 6 : 0;
+        allocsMade = 0;
+        expect(sisb_ssbump_from_heights_buffer(level, domeOut, size, size, &o), "level ground bakes");
+        int32_t fewest = allocsMade;
+        allocsMade = 0;
+        expect(sisb_ssbump_from_heights_buffer(dome, domeOut, size, size, &o), "a dome bakes");
+        total = allocsMade;
+        for (int32_t i = 0; i < total; ++i) {
+            allocsUntilFailure = i;
+            expect(!sisb_ssbump_from_heights_buffer(dome, domeOut, size, size, &o), "failed allocation in the sweep returns 0");
+        }
+        allocsUntilFailure = -1;
+        expect(k & 2 || total > fewest, "the hulls of a dome grow");
+        expect(allocsLive == 0, "no leaks in the sweep");
+    }
+    free(dome);
+    free(level);
+    free(domeOut);
 }
 
 int
@@ -723,10 +1087,13 @@ main(void)
     check_occlusion_in_colors();
     check_wrap();
     check_sizes();
+    check_parts();
     check_sources_and_blur();
     check_angle();
 #if SISB_USE_SIMD
     check_simd();
+    check_sweep_rows();
+    check_sweep_hulls();
 #endif
     check_failures();
 
