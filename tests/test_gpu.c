@@ -38,13 +38,15 @@ test_free(void *ptr)
 #define SI_SSBUMP_GPU_IMPLEMENTATION
 #include "../si_ssbump_gpu.h"
 
-// The GPU version searches with samples, so that is what the CPU version has to do to compare the two
-static sisb_options
-default_options(void)
+// Whether the CPU version rounds after every multiply and add, like the shaders do. It does not when the compiler turns a
+// multiply and an add into one step, which rounds once, or works with more digits than a float has.
+static int
+rounds_every_step(void)
 {
-    sisb_options options = sisb_default_options();
-    options.search = sisb_search_samples;
-    return options;
+    volatile float one = 1.0f, small = 1.0f / 4096.0f;
+    float a = one + small;
+    float sum = a * a + (-one - 2.0f * small); // The last digit of a * a is lost before the add, or not
+    return sum == 0.0f;
 }
 
 // Makes a context without showing a window, and returns 0 if that fails
@@ -151,39 +153,113 @@ make_heights(int32_t w, int32_t h, int32_t kind)
     return p;
 }
 
-static int32_t
-largest_difference(const uint32_t *a, const uint32_t *b, size_t count)
+typedef void(SISB__GL_API *tex_image_2d)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *);
+
+static uint32_t
+new_texture(int32_t format, int32_t w, int32_t h)
 {
+    tex_image_2d texImage2D;
+    void *address = load_gl("glTexImage2D");
+    memcpy(&texImage2D, &address, sizeof(address));
+    uint32_t texture = 0;
+    gpu->gl_GenTextures(1, &texture);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
+    // Keeps the default filter, which needs mipmaps that are not there
+    texImage2D(SISB__GL_TEXTURE_2D, 0, format, w, h, 0, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
+    return texture;
+}
+
+static uint32_t
+new_height_texture(const float *heights, int32_t w, int32_t h)
+{
+    uint32_t texture = new_texture(SISB__GL_R32F, w, h);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
+    gpu->gl_TexSubImage2D(SISB__GL_TEXTURE_2D, 0, 0, 0, w, h, SISB__GL_RED, SISB__GL_FLOAT, heights);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
+    return texture;
+}
+
+static void
+read_texture(uint32_t texture, uint32_t format, uint32_t type, void *out)
+{
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
+    gpu->gl_GetTexImage(SISB__GL_TEXTURE_2D, 0, format, type, out);
+    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
+}
+
+static int32_t worst = 0;         // The largest difference between maps that have to be the same within 2
+static size_t valuesApart = 0;    // How many values were further apart than that, where a few may be
+static size_t valuesCompared = 0; // Out of this many
+static int roundsEveryStep = 0;
+
+// Expects a map from the GPU to be the same as the one from the CPU. With the sampled search that is always within 2 out of
+// 255. So is the sweep, as long as both versions work with the same numbers. But where a pixel sees two tops at the same slope,
+// the last digit of a height decides which of them it measures its light from, and the two answers can be far apart. So after
+// "otherHeights", which are heights that the GPU blurred or read from 8 bits and that differ from the CPU's in the last digit,
+// a few values of a sweep can be anything. The same goes for every sweep if the CPU version does not round at every step.
+static void
+expect_same(const char *what,
+            const uint32_t *cpuOut,
+            const uint32_t *gpuOut,
+            int32_t w,
+            int32_t h,
+            const sisb_options *options,
+            int otherHeights)
+{
+    if (!cpuOut || !gpuOut) {
+        ++failures;
+        printf("  FAIL %s: %s\n", what, cpuOut ? sisb_gpu_error(gpu) : "CPU");
+        return;
+    }
+    size_t count = (size_t)w * h;
+    size_t apart = 0;
     int32_t largest = 0;
     for (size_t i = 0; i < count; ++i) {
         for (int32_t shift = 0; shift < 32; shift += 8) {
-            int32_t d = abs((int32_t)((a[i] >> shift) & 0xFFu) - (int32_t)((b[i] >> shift) & 0xFFu));
+            int32_t d = abs((int32_t)((cpuOut[i] >> shift) & 0xFFu) - (int32_t)((gpuOut[i] >> shift) & 0xFFu));
             largest = sisb__max(largest, d);
+            apart += d > 2;
         }
     }
-    return largest;
+    int sweeps = !options || options->search == sisb_search_sweep;
+    size_t allowed = 0;
+    if (sweeps && (otherHeights || !roundsEveryStep)) {
+        allowed = 16 + count * 4 / 500;
+        valuesApart += apart;
+        valuesCompared += count * 4;
+    } else {
+        worst = sisb__max(worst, largest);
+    }
+    if (apart > allowed) {
+        ++failures;
+        printf("  FAIL %s, %dx%d differs by %d, in %d values by more than 2\n", what, (int)w, (int)h, (int)largest, (int)apart);
+    }
 }
-
-static int32_t worst = 0;
 
 static void
 compare(const char *what, const float *heights, int32_t w, int32_t h, const sisb_options *options)
 {
-    // NULL means the defaults, and the CPU version searches in another way with those
-    sisb_options samples = options ? *options : default_options();
-    samples.search = sisb_search_samples;
-    uint32_t *cpuOut = sisb_ssbump_from_heights(heights, w, h, &samples);
+    int blurs = options && options->blurRadius >= 1.0f;
+    uint32_t *cpuOut = sisb_ssbump_from_heights(heights, w, h, options);
     uint32_t *gpuOut = sisb_gpu_ssbump_from_heights(gpu, heights, w, h, options);
-    if (!cpuOut || !gpuOut) {
-        ++failures;
-        printf("  FAIL %s: %s\n", what, cpuOut ? sisb_gpu_error(gpu) : "CPU");
-    } else {
-        int32_t d = largest_difference(cpuOut, gpuOut, (size_t)w * h);
-        worst = sisb__max(worst, d);
-        if (d > 2) {
-            ++failures;
-            printf("  FAIL %s, %dx%d differs by %d\n", what, (int)w, (int)h, (int)d);
-        }
+    expect_same(what, cpuOut, gpuOut, w, h, options, blurs);
+
+    // A sweep after a blur can still be compared closely: the CPU version gets the heights that the GPU blurred
+    if (blurs && options->search == sisb_search_sweep && gpuOut) {
+        float *blurred = (float *)new_pixels(w, h);
+        uint32_t in = new_height_texture(heights, w, h);
+        uint32_t out = new_height_texture(heights, w, h);
+        expect(sisb_gpu_blur_height_map_texture(gpu, in, out, options->blurRadius, options->edge), "blur for a comparison");
+        read_texture(out, SISB__GL_RED, SISB__GL_FLOAT, blurred);
+        sisb_options plain = *options;
+        plain.blurRadius = 0.0f;
+        uint32_t *expected = sisb_ssbump_from_heights(blurred, w, h, &plain);
+        expect_same(what, expected, gpuOut, w, h, &plain, 0);
+        test_free(expected);
+        gpu->gl_DeleteTextures(1, &in);
+        gpu->gl_DeleteTextures(1, &out);
+        free(blurred);
     }
     test_free(cpuOut);
     test_free(gpuOut);
@@ -193,13 +269,14 @@ static void
 check_options(void)
 {
     int32_t w = 203, h = 150;
-    for (int32_t kind = 0; kind < 4; ++kind) {
-        float *heights = make_heights(w, h, kind);
+    for (int32_t i = 0; i < 8; ++i) {
+        float *heights = make_heights(w, h, i / 2);
         float *map = make_heights(w, h, 0);
-        sisb_options base = default_options();
+        sisb_options base = sisb_default_options();
+        base.search = i % 2 ? sisb_search_samples : sisb_search_sweep;
+        compare("default options", heights, w, h, i % 2 ? &base : NULL);
         base.scale = 2.0f;
         base.occlusionInAlpha = 1;
-        compare("default options", heights, w, h, NULL);
         compare("ambient occlusion", heights, w, h, &base);
         sisb_options o;
 #define TEST(change)                                                                                                        \
@@ -208,6 +285,7 @@ check_options(void)
     compare(#change, heights, w, h, &o)
         TEST(o.edge = sisb_edge_wrap);
         TEST(o.scale = -4.0f);
+        TEST(o.scale = -4.0f; o.edge = sisb_edge_wrap);
         TEST(o.scale = 0.0f);
         TEST(o.shadow = 0.0f);
         TEST(o.shadow = 0.5f);
@@ -218,6 +296,7 @@ check_options(void)
         TEST(o.occlusionRadius = 32);
         TEST(o.occlusionRadius = 32; o.shadowMode = sisb_shadow_valve; o.edge = sisb_edge_wrap);
         TEST(o.occlusionDirections = 7);
+        TEST(o.occlusionDirections = 7; o.edge = sisb_edge_wrap; o.shadow = 0.0f);
         TEST(o.occlusionSamples = 5);
         TEST(o.occlusionStrength = 0.0f);
         TEST(o.occlusionStrength = 0.4f);
@@ -230,6 +309,8 @@ check_options(void)
         TEST(o.blurRadius = 3.0f);
         TEST(o.blurRadius = 500.0f; o.edge = sisb_edge_wrap);
         TEST(o.directions = 1; o.samples = 1; o.maxDistance = 1);
+        TEST(o.directions = 5; o.scale = 20.0f);
+        TEST(o.directions = 33; o.edge = sisb_edge_wrap);
         TEST(o.samples = 40; o.maxDistance = 900; o.edge = sisb_edge_wrap);
         TEST(o.samples = 40; o.maxDistance = INT32_MAX);
 #undef TEST
@@ -241,12 +322,13 @@ check_options(void)
 static void
 check_random(void)
 {
-    for (int32_t i = 0; i < 1000; ++i) {
+    for (int32_t i = 0; i < 2000; ++i) {
         int32_t w = random_int(1, i % 7 ? 90 : 4);
         int32_t h = random_int(1, i % 11 ? 90 : 4);
         float *heights = make_heights(w, h, i % 5);
         float *map = make_heights(w, h, 0);
-        sisb_options o = default_options();
+        sisb_options o = sisb_default_options();
+        o.search = i % 2 ? sisb_search_samples : sisb_search_sweep;
         o.scale = random_float(-5.0f, i % 13 ? 16.0f : 50.0f);
         o.blurRadius = random_int(0, 2) ? 0.0f : random_float(0.0f, 20.0f);
         o.shadow = random_float(0.0f, 1.3f);
@@ -276,18 +358,44 @@ check_random(void)
 static void
 check_tasks(void)
 {
-    float *heights = make_heights(700, 600, 3);
-    sisb_options o = default_options();
+    int32_t w = 700, h = 600;
+    float *heights = make_heights(w, h, 3);
+    sisb_options o = sisb_default_options();
+    o.search = sisb_search_samples;
     o.directions = 24;
     o.samples = 40;
-    compare("a bake in tiles", heights, 700, 600, &o);
+    compare("a bake in tiles", heights, w, h, &o);
+
+    // A sweep in far more parts than it would get, which has to give the same map as in one piece
+    for (int32_t i = 0; i < 2; ++i) {
+        o = sisb_default_options();
+        o.edge = i ? sisb_edge_wrap : sisb_edge_clamp;
+        o.occlusionInAlpha = 1;
+        o.occlusionDirections = 5;
+        uint32_t *whole = sisb_gpu_ssbump_from_heights(gpu, heights, w, h, &o);
+        gpu->taskSize = 1 << 14;
+        gpu->sweepPoints = 1 << 20;
+        uint32_t *parts = sisb_gpu_ssbump_from_heights(gpu, heights, w, h, &o);
+        gpu->taskSize = SISB__GPU_TASK_SIZE;
+        gpu->sweepPoints = SISB__GPU_SWEEP_POINTS;
+        expect(whole && parts && !memcmp(whole, parts, (size_t)w * h * 4), "a sweep in parts is the same as in one piece");
+        compare("a sweep in one piece", heights, w, h, &o);
+        test_free(whole);
+        test_free(parts);
+    }
     free(heights);
 
-    heights = make_heights(8200, 2100, 3);
-    o = default_options();
-    o.shadow = 0.0f;
+    w = 8200;
+    h = 2100;
+    heights = make_heights(w, h, 3);
+    o = sisb_default_options();
+    o.search = sisb_search_samples;
+    o.shadow = 0.0f; // Nothing to search for
     o.blurRadius = 30.0f;
-    compare("a blur in parts", heights, 8200, 2100, &o);
+    compare("a blur in parts", heights, w, h, &o);
+    o = sisb_default_options();
+    o.directions = 4;
+    compare("a large sweep", heights, w, h, &o); // One direction alone has more points than are normally kept
     free(heights);
 }
 
@@ -300,13 +408,14 @@ check_images(void)
     for (size_t i = 0; i < count; ++i) {
         in[i] = (uint32_t)random_int(0, 0xFFFF) << 16 | (uint32_t)random_int(0, 0xFFFF);
     }
-    sisb_options o = default_options();
+    sisb_options o = sisb_default_options();
     static const sisb_height_source sources[] = {sisb_height_luminance, sisb_height_red, sisb_height_alpha};
-    for (int32_t i = 0; i < 3; ++i) {
-        o.heightSource = sources[i];
+    for (int32_t i = 0; i < 6; ++i) {
+        o.heightSource = sources[i / 2];
+        o.search = i % 2 ? sisb_search_samples : sisb_search_sweep;
         uint32_t *a = sisb_ssbump(in, w, h, &o);
         uint32_t *b = sisb_gpu_ssbump(gpu, in, w, h, &o);
-        expect(a && b && largest_difference(a, b, count) <= 2, "8 bit image");
+        expect_same("8 bit image", a, b, w, h, &o, 0);
         test_free(a);
         test_free(b);
     }
@@ -314,23 +423,6 @@ check_images(void)
     expect(sisb_gpu_ssbump_buffer(gpu, in, in, w, h, &o) && expected && !memcmp(expected, in, count * 4), "bake in place");
     test_free(expected);
     free(in);
-}
-
-typedef void(SISB__GL_API *tex_image_2d)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *);
-
-static uint32_t
-new_texture(int32_t format, int32_t w, int32_t h)
-{
-    tex_image_2d texImage2D;
-    void *address = load_gl("glTexImage2D");
-    memcpy(&texImage2D, &address, sizeof(address));
-    uint32_t texture = 0;
-    gpu->gl_GenTextures(1, &texture);
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
-    // Keeps the default filter, which needs mipmaps that are not there
-    texImage2D(SISB__GL_TEXTURE_2D, 0, format, w, h, 0, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, NULL);
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
-    return texture;
 }
 
 static void
@@ -344,29 +436,26 @@ check_texture(void)
     uint32_t texture = new_texture(SISB__GL_RGBA8, w, h);
 
     expect(sisb_gpu_set_heights(gpu, heights, w, h), "set heights");
-    sisb_options o = default_options();
-    for (int32_t i = 0; i < 4; ++i) {
+    sisb_options o = sisb_default_options();
+    for (int32_t i = 0; i < 6; ++i) {
+        o.search = i < 3 ? sisb_search_sweep : sisb_search_samples;
         o.scale = 1.0f + (float)i;
-        o.blurRadius = i == 1 ? 4.0f : 0.0f; // Must not change the heights that are kept
+        o.blurRadius = i % 3 == 1 ? 4.0f : 0.0f; // Must not change the heights that are kept
         uint32_t *expected = sisb_ssbump_from_heights(heights, w, h, &o);
         expect(sisb_gpu_ssbump_texture(gpu, texture, &o), "bake to a texture");
-        gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
-        gpu->gl_GetTexImage(SISB__GL_TEXTURE_2D, 0, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, out);
-        gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
-        expect(expected && largest_difference(expected, out, count) <= 2, "texture is the same as the CPU version");
+        read_texture(texture, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, out);
+        expect_same("texture is the same as the CPU version", expected, out, w, h, &o, o.blurRadius >= 1.0f);
         test_free(expected);
     }
     for (size_t i = 0; i < count; ++i) {
         in[i] = (uint32_t)random_int(0, 255) << 24;
     }
-    o = default_options();
+    o = sisb_default_options();
     o.heightSource = sisb_height_alpha;
     uint32_t *expected = sisb_ssbump(in, w, h, &o);
     expect(sisb_gpu_set_image(gpu, in, w, h, sisb_height_alpha) && sisb_gpu_ssbump_texture(gpu, texture, NULL), "set image");
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
-    gpu->gl_GetTexImage(SISB__GL_TEXTURE_2D, 0, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, out);
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
-    expect(expected && largest_difference(expected, out, count) <= 2, "texture from an image");
+    read_texture(texture, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, out);
+    expect_same("texture from an image", expected, out, w, h, &o, 0);
     test_free(expected);
 
     uint32_t smaller = new_texture(SISB__GL_RGBA8, w - 1, h);
@@ -390,24 +479,6 @@ check_texture(void)
     free(heights);
     free(in);
     free(out);
-}
-
-static uint32_t
-new_height_texture(const float *heights, int32_t w, int32_t h)
-{
-    uint32_t texture = new_texture(SISB__GL_R32F, w, h);
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
-    gpu->gl_TexSubImage2D(SISB__GL_TEXTURE_2D, 0, 0, 0, w, h, SISB__GL_RED, SISB__GL_FLOAT, heights);
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
-    return texture;
-}
-
-static void
-read_texture(uint32_t texture, uint32_t format, uint32_t type, void *out)
-{
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, texture);
-    gpu->gl_GetTexImage(SISB__GL_TEXTURE_2D, 0, format, type, out);
-    gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, 0);
 }
 
 static float
@@ -435,7 +506,7 @@ check_height_texture(void)
     uint32_t out = new_height_texture(heights, w, h);
     uint32_t result = new_texture(SISB__GL_RGBA8, w, h);
 
-    sisb_options o = default_options();
+    sisb_options o = sisb_default_options();
     o.occlusionInAlpha = 1;
     expect(sisb_gpu_set_heights(gpu, heights, w, h) && sisb_gpu_ssbump_texture(gpu, result, &o), "bake heights from memory");
     read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromMemory);
@@ -481,14 +552,18 @@ check_height_texture(void)
 
         sisb_options b = o;
         b.edge = edge;
+        b.search = i % 4 < 2 ? sisb_search_sweep : sisb_search_samples;
         b.blurRadius = radius;
         uint32_t *expected = sisb_ssbump_from_heights(heights, w, h, &b);
         b.blurRadius = 0.0f;
+        uint32_t *sameHeights = sisb_ssbump_from_heights(inPlace, w, h, &b);
         expect(sisb_gpu_set_heights_texture(gpu, same) && sisb_gpu_ssbump_texture(gpu, result, &b), "bake a blurred texture");
         read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromTexture);
-        expect(expected && largest_difference(expected, fromTexture, count) <= 2, "blurred texture bakes like the CPU version");
+        expect_same("blurred texture bakes like the CPU version", expected, fromTexture, w, h, &b, 1);
+        expect_same("blurred texture bakes like the CPU version with its heights", sameHeights, fromTexture, w, h, &b, 0);
         expect(sisb_gpu_set_heights_texture(gpu, in), "set the heights again");
         test_free(expected);
+        test_free(sameHeights);
         free(inPlace);
         gpu->gl_DeleteTextures(1, &same);
     }
@@ -518,7 +593,7 @@ check_height_texture(void)
     uint32_t *expected = sisb_ssbump(image, w, h, &o);
     expect(sisb_gpu_set_heights_texture(gpu, colors) && sisb_gpu_ssbump_texture(gpu, result, &o), "heights from an 8 bit texture");
     read_texture(result, SISB__GL_RGBA, SISB__GL_UNSIGNED_INT_8_8_8_8_REV, fromTexture);
-    expect(expected && largest_difference(expected, fromTexture, count) <= 2, "8 bit texture bakes like the CPU version");
+    expect_same("8 bit texture bakes like the CPU version", expected, fromTexture, w, h, &o, 1);
     expect(sisb_gpu_blur_height_map_texture(gpu, colors, out, 4.0f, sisb_edge_wrap), "blur from an 8 bit texture");
     test_free(expected);
 
@@ -584,6 +659,7 @@ check_state(void)
     }
     gpu->gl_ActiveTexture(SISB__GL_TEXTURE0 + 5);
     gpu->gl_BindImageTexture(0, mine[1], 0, 1, 0, 0x88BA, SISB__GL_R32UI); // GL_READ_WRITE
+    gpu->gl_BindImageTexture(1, mine[0], 0, 0, 0, 0x88B8, SISB__GL_RGBA8); // GL_READ_ONLY
     gpu->gl_BindBufferRange(SISB__GL_UNIFORM_BUFFER, 0, buffers[0], 1024, 512);
     gpu->gl_BindBufferBase(SISB__GL_SHADER_STORAGE_BUFFER, 0, buffers[1]);
     gpu->gl_BindBufferRange(SISB__GL_SHADER_STORAGE_BUFFER, 2, buffers[2], 256, 1024);
@@ -602,7 +678,7 @@ check_state(void)
     sisb__gpu_state before, after;
     sisb__gpu_begin(gpu, &before);
     sisb__gpu_end(gpu, &before);
-    sisb_options o = default_options();
+    sisb_options o = sisb_default_options();
     o.blurRadius = 2.0f;
     o.occlusionInAlpha = 1;
     o.occlusionMap = heights;
@@ -615,10 +691,10 @@ check_state(void)
     sisb__gpu_begin(gpu, &after);
     sisb__gpu_end(gpu, &after);
     expect(!memcmp(&before, &after, sizeof(before)), "puts the state back");
-    expect(before.program == (int32_t)program && before.activeTexture == SISB__GL_TEXTURE0 + 5 &&
-               before.textures[1] == (int32_t)mine[1] && before.samplers[0] == (int32_t)samplers[0] && before.image[4] == 0x88BA &&
-               before.ranges[0][0] == 1024 && before.ranges[3][1] == 1024 && before.unpack[2] == 3 && before.pack[5] == 8 &&
-               before.packBuffer == (int32_t)buffers[2] && before.storageBuffer == (int32_t)buffers[3],
+    expect(before.program == (int32_t)program && before.activeTexture == SISB__GL_TEXTURE0 + 5 && before.textures[1] == (int32_t)mine[1] &&
+               before.samplers[0] == (int32_t)samplers[0] && before.images[0][4] == 0x88BA && before.images[1][0] == (int32_t)mine[0] &&
+               before.images[1][4] == 0x88B8 && before.ranges[0][0] == 1024 && before.ranges[3][1] == 1024 && before.unpack[2] == 3 &&
+               before.pack[5] == 8 && before.packBuffer == (int32_t)buffers[2] && before.storageBuffer == (int32_t)buffers[3],
            "reads the state");
     expect(expected && result && !memcmp(expected, result, (size_t)w * h * 4), "the state does not change the result");
     test_free(expected);
@@ -647,7 +723,7 @@ check_failures(void)
     uint32_t in[4] = {0, 0xFFu, 0xFFFFu, 0xFFFFFFu};
     uint32_t out[4];
     float heights[4] = {0.0f, 1.0f, 0.5f, 0.0f};
-    sisb_options good = default_options();
+    sisb_options good = sisb_default_options();
     sisb_options o;
 
     expect(!sisb_gpu_ssbump(gpu, in, 0, 2, NULL) && !sisb_gpu_ssbump_buffer(gpu, in, out, 2, -1, NULL), "bad size");
@@ -659,36 +735,58 @@ check_failures(void)
     o = good; o.heightSource = (sisb_height_source)7;
     expect(!sisb_gpu_ssbump(gpu, in, 2, 2, &o), "bad height source");
     expect(sisb_gpu_ssbump_from_heights_buffer(gpu, heights, out, 2, 2, &o), "float heights ignore the height source");
-    o = good; o.directions = INT32_MAX; o.samples = INT32_MAX; o.maxDistance = INT32_MAX;
-    expect(!sisb_gpu_ssbump(gpu, in, 2, 2, &o) && strstr(sisb_gpu_error(gpu), "Too many"), "too many directions");
-    o.shadow = 0.0f; // Now there is nothing to search for
-    expect(sisb_gpu_ssbump_buffer(gpu, in, out, 2, 2, &o), "unused directions");
+    o = good; o.search = (sisb_search_mode)7;
+    expect(!sisb_gpu_ssbump_from_heights(gpu, heights, 2, 2, &o), "bad search");
 
-    o = good;
-    o.occlusionInAlpha = 1;
-    o.maxDistance = INT32_MAX;
-    o.samples = 40;
-    o.occlusionRadius = INT32_MAX;
-    o.occlusionStrength = 1e38f;
     static const float scales[] = {1e-30f, 1e10f, 1e38f, -1e38f};
-    for (int32_t i = 0; i < 4; ++i) {
-        o.scale = scales[i];
-        expect(sisb_gpu_ssbump_buffer(gpu, in, out, 2, 2, &o), "extreme scale");
+    for (int32_t s = 0; s < 2; ++s) {
+        good.search = s ? sisb_search_samples : sisb_search_sweep;
+        o = good; o.directions = INT32_MAX; o.samples = INT32_MAX; o.maxDistance = INT32_MAX;
+        expect(!sisb_gpu_ssbump(gpu, in, 2, 2, &o) && strstr(sisb_gpu_error(gpu), "Too many"), "too many directions");
+        o.shadow = 0.0f; // Now there is nothing to search for
+        expect(sisb_gpu_ssbump_buffer(gpu, in, out, 2, 2, &o), "unused directions");
+
+        o = good;
+        o.occlusionInAlpha = 1;
+        o.maxDistance = INT32_MAX;
+        o.samples = 40;
+        o.occlusionRadius = s ? INT32_MAX : 0;
+        o.occlusionStrength = 1e38f;
+        for (int32_t i = 0; i < 8; ++i) {
+            o.scale = scales[i / 2];
+            o.edge = i % 2 ? sisb_edge_wrap : sisb_edge_clamp;
+            expect(sisb_gpu_ssbump_buffer(gpu, in, out, 2, 2, &o), "extreme scale");
+        }
+
+        // Fail each allocation in turn. A sweep also allocates its directions, and what the shaders need to know about them
+        int live = allocsLive;
+        allocsMade = 0;
+        uint32_t *result = sisb_gpu_ssbump(gpu, in, 2, 2, &good);
+        expect(result != NULL, "bake");
+        test_free(result);
+        int32_t total = allocsMade;
+        for (int32_t i = 0; i < total; ++i) {
+            allocsUntilFailure = i;
+            expect(!sisb_gpu_ssbump(gpu, in, 2, 2, &good) && strstr(sisb_gpu_error(gpu), "memory"), "failed allocation returns NULL");
+        }
+        allocsUntilFailure = -1;
+        expect(total == (s ? 3 : 6) && allocsLive == live, "no leaks");
     }
 
-    // Fail each allocation in turn
-    int live = allocsLive;
-    allocsMade = 0;
-    uint32_t *result = sisb_gpu_ssbump(gpu, in, 2, 2, NULL);
-    expect(result != NULL, "bake");
-    test_free(result);
-    int32_t total = allocsMade;
-    for (int32_t i = 0; i < total; ++i) {
-        allocsUntilFailure = i;
-        expect(!sisb_gpu_ssbump(gpu, in, 2, 2, NULL) && strstr(sisb_gpu_error(gpu), "memory"), "failed allocation returns NULL");
-    }
-    allocsUntilFailure = -1;
-    expect(total == 3 && allocsLive == live, "no leaks");
+    // A sweep keeps the points of a direction in one texture, and here that is too small for them
+    int32_t maxTextureSize = gpu->maxTextureSize;
+    float *large = make_heights(60, 60, 2);
+    gpu->maxTextureSize = 64;
+    expect(!sisb_gpu_ssbump_from_heights(gpu, large, 60, 60, NULL) && strstr(sisb_gpu_error(gpu), "sisb_search_sweep"),
+           "too large for a sweep");
+    expect(!gpu->gl_GetError(), "no errors left behind");
+    good.search = sisb_search_samples;
+    uint32_t *sampled = sisb_gpu_ssbump_from_heights(gpu, large, 60, 60, &good);
+    expect(sampled != NULL, "samples fit when a sweep does not");
+    gpu->maxTextureSize = maxTextureSize;
+    compare("a sweep after one that did not fit", large, 60, 60, NULL);
+    test_free(sampled);
+    free(large);
 }
 
 static const char *missingName;
@@ -722,6 +820,7 @@ main(int argc, char **argv)
         return failures || needGpu;
     }
     expect(!error, "no error on success");
+    roundsEveryStep = rounds_every_step();
     missingName = "glDispatchCompute";
     expect(!sisb_gpu_create(load_with_gap, &error) && strstr(error, missingName), "missing function");
 
@@ -744,5 +843,9 @@ main(int argc, char **argv)
            (int)worst,
            (int)sizeof(void *) * 8,
            getString(0x1F01)); // GL_RENDERER
+    printf("%d of %.0f values of sweeps were further apart %s\n",
+           (int)valuesApart,
+           (double)valuesCompared,
+           roundsEveryStep ? "after a blur or from 8 bits" : "because this build does not round like the shaders");
     return failures > 0;
 }

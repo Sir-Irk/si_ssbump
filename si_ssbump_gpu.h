@@ -3,9 +3,8 @@
 /***************************************************************************
  * The GPU version of Sir Irk's self-shadowing bump map (SSBUMP) baker
  *
- * Bakes the same maps as si_ssbump.h does with sisb_search_samples, with OpenGL 4.3 compute shaders. It takes the same options
- * and always searches with samples, whatever "search" says. The results are normally within 1 or 2 out of 255 of the CPU
- * version with that search. This is a separate file, so si_ssbump.h has nothing to do with OpenGL.
+ * Bakes the same maps as si_ssbump.h, with OpenGL 4.3 compute shaders. It takes the same options, and the results are normally
+ * within 1 or 2 out of 255 of the CPU version. This is a separate file, so si_ssbump.h has nothing to do with OpenGL.
  *
  * Basic use:
  *     Put si_ssbump.h in the same folder, and #define SI_SSBUMP_GPU_IMPLEMENTATION in one file before including this header to
@@ -31,9 +30,20 @@
  *
  * SI_SSBUMP_STATIC, SISB_MALLOC and SISB_FREE work like in si_ssbump.h.
  *
+ * Both searches of si_ssbump.h are here. For sisb_search_sweep, the default, the GPU keeps 16 bytes for each pixel, and 8
+ * more for each pixel and each direction that it works on at once, or 16 with sisb_edge_wrap. It works on as many directions
+ * as fit in about 290 MB, and at least on one. sisb_search_samples needs neither.
+ *
+ * A sweep comes out the same as on the CPU as long as both work with the same numbers. Where a pixel sees two tops at exactly
+ * the same slope, the last digit of a height decides which of them its light is measured from. So a few pixels can differ by
+ * more than 2 out of 255 after a blur on the GPU, with heights from an 8 bit texture, and next to a CPU version that the
+ * compiler fused multiplies and adds for (-mfma, or ARM).
+ *
  *
  * Changelog:
- *     1.2 For si_ssbump.h 2.0. Does not have its new search yet, and keeps searching with samples.
+ *     1.2 For si_ssbump.h 2.0, and with its new search, sisb_search_sweep. That is the default, so the output changes like
+ *         that of the CPU version, and a bake needs more memory on the GPU. options.search = sisb_search_samples bakes what
+ *         1.1 did.
  *     1.1 Added sisb_gpu_set_heights_texture and sisb_gpu_blur_height_map_texture, for heights that are already on the GPU.
  *     1.0 First public version.
  *
@@ -71,6 +81,8 @@ typedef void *(*sisb_gpu_loader)(const char *name);
 // Functions that return an int return 1 on success and 0 on failure, and functions that return a buffer return NULL on failure.
 // sisb_gpu_error says what went wrong. Nothing falls back to the CPU on its own.
 // "options" can always be NULL for the defaults. Images can be as large as the largest texture of the GPU, normally 16384.
+// sisb_search_sweep stops before that, because what it keeps for one direction has to fit in one texture. With 16384 as the
+// largest, it bakes up to about 16300x16300, or 11500x11500 with sisb_edge_wrap.
 
 SISB_DEF sisb_gpu *
 sisb_gpu_create(sisb_gpu_loader loader, const char **error);
@@ -182,6 +194,8 @@ extern "C" {
 #define SISB__GL_RGBA 0x1908
 #define SISB__GL_RGBA8 0x8058
 #define SISB__GL_R32F 0x822E
+#define SISB__GL_RG32F 0x8230
+#define SISB__GL_RGBA32F 0x8814
 #define SISB__GL_R32UI 0x8236
 #define SISB__GL_FLOAT 0x1406
 #define SISB__GL_UNSIGNED_INT 0x1405
@@ -201,6 +215,8 @@ extern "C" {
 #define SISB__GL_IMAGE_BINDING_FORMAT 0x906E
 #define SISB__GL_STREAM_DRAW 0x88E0
 #define SISB__GL_WRITE_ONLY 0x88B9
+#define SISB__GL_READ_WRITE 0x88BA
+#define SISB__GL_READ_ONLY 0x88B8
 #define SISB__GL_ALL_BARRIER_BITS 0xFFFFFFFFu
 #define SISB__GL_CURRENT_PROGRAM 0x8B8D
 #define SISB__GL_COMPUTE_SHADER 0x91B9
@@ -272,6 +288,8 @@ enum
     sisb__gpu_blurred,   // The heights after the blur
     sisb__gpu_occlusion, // A copy of "occlusionMap"
     sisb__gpu_output,    // The SSBUMP, when it goes to memory
+    sisb__gpu_sums,      // With sisb_search_sweep: the light above the horizon of each pixel, and ambient light in alpha
+    sisb__gpu_nodes,     // With sisb_search_sweep: the points of the hulls of the directions that are being worked on
     sisb__gpu_texture_count,
 };
 
@@ -285,13 +303,17 @@ struct sisb_gpu
     uint32_t convertProgram;
     uint32_t copyProgram;
     uint32_t blurProgram;
+    uint32_t hullProgram;
+    uint32_t lightProgram;
     uint32_t bakeProgram;
-    uint32_t buffers[4]; // The settings, then the three tables of the bake shader
+    uint32_t buffers[6]; // The settings, the three tables of the bake shader, and the two tables of a sweep
     uint32_t sampler;    // Reads single pixels from a texture of the caller, whatever its own filter is
     uint32_t textures[sisb__gpu_texture_count];
     int32_t sizes[sisb__gpu_texture_count][2];
     int32_t maxTextureSize;
     int64_t maxTableSize;
+    int32_t taskSize;    // SISB__GPU_TASK_SIZE. The tests make it smaller
+    int32_t sweepPoints; // SISB__GPU_SWEEP_POINTS. The tests make it smaller
     int hasHeights;
     char error[1024];
 };
@@ -303,10 +325,10 @@ typedef struct
     int32_t addLight, addAmbient, sharedSearch, fadedAmbient;
     int32_t useMap, occlusionInAlpha, occlusionInColors, green;
     int32_t blue, directionCount, distanceCount, ambientDirectionCount;
-    int32_t ambientDistanceCount;
+    int32_t ambientDistanceCount, sweepLight, sweepAmbient;
     float relief, shadow, brightness;
     float occlusionStrength;
-    float unused[3];
+    float unused;
 } sisb__gpu_settings;
 
 // Where to look in one direction at one distance: whole pixels, and how far it is to the next one
@@ -324,6 +346,39 @@ typedef struct
     float unused;
 } sisb__gpu_distance;
 
+// One direction of a sweep, which is what sisb__sweep and sisb__sweep_pass know about it. The order matches "Sweep" in the
+// shaders. The size has to be a multiple of 16 bytes.
+typedef struct
+{
+    int32_t turned, look;
+    int32_t slots; // How many tracks have a pixel next to them
+    int32_t firstTrack;
+    int32_t before;      // How many visits come before the first row
+    int32_t total;       // How many visits there are
+    int32_t visitBase;   // Where its visits start in the table
+    int32_t nodeBase;    // Where its points start in the texture
+    int32_t borderBase;  // With sisb_edge_clamp: where the points of the track along its border start in the texture
+    int32_t borderPixel; // With sisb_edge_clamp: the pixel of each row that the track along the border takes its height from
+    int32_t unused[2];
+    float firstTime; // Before every visit. That is where the points under every hull are
+    float flip;      // -1 turns the heights over, for a negative relief
+    float scale, relief;
+    float dirSide, dirMain;
+    float up, unusedFloat;
+    float across[4], lowest[4], level[4], perSurface[4]; // From sisb__direction_light. "level" is "fixed", which shaders cannot say
+} sisb__gpu_sweep;
+
+// One row that the tracks of a direction visit. The order matches "Visit" in the shaders.
+typedef struct
+{
+    int32_t y;     // The row of the image that the tracks run over
+    int32_t shift; // The hull of track j is this many places further, and around the end
+    int32_t enter; // With sisb_edge_clamp: how many tracks come in from the left, or minus how many from the right
+    float t;
+    float part; // How far the tracks are on the way from one pixel to the next
+    float unused[3];
+} sisb__gpu_visit;
+
 // NOTE: the shaders are lists of lines, because compilers limit the length of a string.
 
 // clang-format off
@@ -338,7 +393,7 @@ static const char *const sisb__convert_shader[] = {
     "    if (any(greaterThanEqual(pixel, textureSize(image, 0)))) return;\n",
     "    uint c = texelFetch(image, pixel, 0).r;\n",
     "    vec3 color = vec3(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u);\n",
-    "    float height = 0.21 * color.r + 0.72 * color.g + 0.07 * color.b;\n",
+    "    precise float height = 0.21 * color.r + 0.72 * color.g + 0.07 * color.b;\n",
     "    if (source == 1) height = color.r;\n",
     "    if (source == 2) height = float(c >> 24);\n",
     "    imageStore(result, pixel, vec4(height * (1.0 / 255.0)));\n",
@@ -404,12 +459,40 @@ static const char *const sisb__blur_shader[] = {
 // clang-format on
 
 // clang-format off
+#define SISB__GPU_SKY_LINES                                                                                                                \
+    "const float MAX_SLOPE = 10000.0;\n",                                                                                                  \
+    "\n",                                                                                                                                  \
+    "float clampSlope(float slope) { return min(max(slope, -MAX_SLOPE), MAX_SLOPE); }\n",                                                  \
+    "\n",                                                                                                                                  \
+    "float angleFromUp(float slope) {\n",                                                                                                  \
+    "    float size = abs(slope);\n",                                                                                                      \
+    "    float z = min(size, 1.0) / max(size, 1.0);\n",                                                                                    \
+    "    float z2 = z * z;\n",                                                                                                             \
+    "    float p = 0.00737396;\n",                                                                                                         \
+    "    p = p * z2 - 0.03551975;\n",                                                                                                      \
+    "    p = p * z2 + 0.08216761;\n",                                                                                                      \
+    "    p = p * z2 - 0.13398791;\n",                                                                                                      \
+    "    p = p * z2 + 0.19861854;\n",                                                                                                      \
+    "    p = p * z2 - 0.33325395;\n",                                                                                                      \
+    "    float angle = z + z * z2 * p;\n",                                                                                                 \
+    "    angle = size > 1.0 ? angle : 1.57079633 - angle;\n",                                                                              \
+    "    return slope < 0.0 ? 3.14159265 - angle : angle;\n",                                                                              \
+    "}\n",                                                                                                                                 \
+    "\n",                                                                                                                                  \
+    "float skyAmbient(float surface, float horizon) {\n",                                                                                  \
+    "    float c2 = 1.0 / (1.0 + horizon * horizon);\n",                                                                                   \
+    "    return 0.5 * (c2 - surface * (angleFromUp(horizon) - horizon * c2));\n",                                                          \
+    "}\n"
+// clang-format on
+
+// clang-format off
 static const char *const sisb__bake_shader[] = {
     "#version 430 core\n",
     "layout(local_size_x = 8, local_size_y = 8) in;\n",
     "layout(binding = 0) uniform sampler2D heights;\n",
     "layout(binding = 1) uniform sampler2D occlusionMap;\n",
     "layout(binding = 0, rgba8) writeonly uniform image2D result;\n",
+    "layout(binding = 1, rgba32f) readonly uniform image2D sums;\n",
     "layout(location = 0) uniform ivec2 firstPixel;\n",
     "layout(location = 1) uniform ivec2 endPixel;\n",
     "// The same order as sisb__gpu_settings\n",
@@ -418,7 +501,7 @@ static const char *const sisb__bake_shader[] = {
     "    int addLight, addAmbient, sharedSearch, fadedAmbient;\n",
     "    int useMap, occlusionInAlpha, occlusionInColors, green;\n",
     "    int blue, directionCount, distanceCount, ambientDirectionCount;\n",
-    "    int ambientDistanceCount;\n",
+    "    int ambientDistanceCount, sweepLight, sweepAmbient;\n",
     "    float relief, shadow, brightness;\n",
     "    float occlusionStrength;\n",
     "};\n",
@@ -429,12 +512,11 @@ static const char *const sisb__bake_shader[] = {
     "layout(std430, binding = 1) readonly buffer Distances { Distance distances[]; };\n",
     "layout(std430, binding = 2) readonly buffer Directions { vec2 directions[]; };\n",
     "\n",
-    "const float MAX_SLOPE = 10000.0;\n",
+    SISB__GPU_SKY_LINES,
+    "\n",
     "const vec3 BASIS[3] = vec3[3](vec3(0.81649658, 0.0, 0.57735027),\n",
     "                              vec3(-0.40824829, 0.70710678, 0.57735027),\n",
     "                              vec3(-0.40824829, -0.70710678, 0.57735027));\n",
-    "\n",
-    "float clampSlope(float slope) { return min(max(slope, -MAX_SLOPE), MAX_SLOPE); }\n",
     "\n",
     "float skyLight(float across, float up, float surface, float horizon) {\n",
     "    float c = 1.0 / sqrt(1.0 + horizon * horizon);\n",
@@ -442,26 +524,6 @@ static const char *const sisb__bake_shader[] = {
     "    float rest = s > 0.0 ? c * c / (1.0 + s) : 1.0 - s;\n",
     "    return ((across - surface * up) * c * c * c + up * rest * (1.0 + s + s * s) -\n",
     "            surface * across * rest * rest * (2.0 + s)) * (1.0 / 3.0);\n",
-    "}\n",
-    "\n",
-    "float angleFromUp(float slope) {\n",
-    "    float size = abs(slope);\n",
-    "    float z = min(size, 1.0) / max(size, 1.0);\n",
-    "    float z2 = z * z;\n",
-    "    float p = 0.00737396;\n",
-    "    p = p * z2 - 0.03551975;\n",
-    "    p = p * z2 + 0.08216761;\n",
-    "    p = p * z2 - 0.13398791;\n",
-    "    p = p * z2 + 0.19861854;\n",
-    "    p = p * z2 - 0.33325395;\n",
-    "    float angle = z + z * z2 * p;\n",
-    "    angle = size > 1.0 ? angle : 1.57079633 - angle;\n",
-    "    return slope < 0.0 ? 3.14159265 - angle : angle;\n",
-    "}\n",
-    "\n",
-    "float skyAmbient(float surface, float horizon) {\n",
-    "    float c2 = 1.0 / (1.0 + horizon * horizon);\n",
-    "    return 0.5 * (c2 - surface * (angleFromUp(horizon) - horizon * c2));\n",
     "}\n",
     "\n",
     "float heightAt(ivec2 pixel) {\n",
@@ -517,7 +579,7 @@ static const char *const sisb__bake_shader[] = {
     "                open[c] += up * skyAmbient(lowest, clampSlope(max(valveHorizon, start)));\n",
     "                all[c] += up * skyAmbient(lowest, start);\n",
     "            } else {\n",
-    "                open[c] += skyLight(across, up, surface, max(horizon, lowest));\n",
+    "                if (sweepLight == 0) open[c] += skyLight(across, up, surface, max(horizon, lowest));\n",
     "                all[c] += skyLight(across, up, surface, max(surface, lowest));\n",
     "            }\n",
     "        }\n",
@@ -544,6 +606,10 @@ static const char *const sisb__bake_shader[] = {
     "        if (fadedAmbient == 0) open.w += skyAmbient(surface, clampSlope(horizon));\n",
     "    }\n",
     "\n",
+    "    // With sisb_search_sweep the light above the horizon was added up before, and the loops above had no distances\n",
+    "    if (sweepLight != 0) open.rgb = imageLoad(sums, pixel).rgb;\n",
+    "    if (sweepAmbient != 0) open.w = imageLoad(sums, pixel).a;\n",
+    "\n",
     "    float occlusion = 1.0;\n",
     "    if (occlusionInAlpha != 0 || occlusionInColors != 0) {\n",
     "        if (useMap != 0) occlusion = texelFetch(occlusionMap, pixel, 0).r;\n",
@@ -568,6 +634,297 @@ static const char *const sisb__bake_shader[] = {
     "    vec4 pixelColor = vec4(color.r, color[green], color[blue], occlusionInAlpha != 0 ? occlusion : 1.0);\n",
     "    // Round like the CPU version, instead of leaving it to the GPU\n",
     "    imageStore(result, pixel, floor(min(max(pixelColor, 0.0), 1.0) * 255.0 + 0.5) / 255.0);\n",
+    "}\n",
+};
+// clang-format on
+
+// clang-format off
+#define SISB__GPU_SWEEP_LINES                                                                                                              \
+    "// The same order as sisb__gpu_sweep and sisb__gpu_visit\n",                                                                          \
+    "struct Sweep {\n",                                                                                                                    \
+    "    int turned, look, slots, firstTrack;\n",                                                                                          \
+    "    int before, total, visitBase, nodeBase;\n",                                                                                       \
+    "    int borderBase, borderPixel, unused0, unused1;\n",                                                                                \
+    "    float firstTime, flip, scale, relief;\n",                                                                                         \
+    "    float dirSide, dirMain, up, unused2;\n",                                                                                          \
+    "    vec4 across, lowest, level, perSurface;\n",                                                                                       \
+    "};\n",                                                                                                                                \
+    "struct Visit { int y, shift, enter; float t, part, unused0, unused1, unused2; };\n",                                                  \
+    "layout(std430, binding = 0) readonly buffer Sweeps { Sweep sweeps[]; };\n",                                                           \
+    "layout(std430, binding = 1) readonly buffer Visits { Visit visits[]; };\n",                                                           \
+    "layout(location = 0) uniform ivec2 nodeLayout; // Where a point is in the texture: a mask for x and a shift for y\n",                 \
+    "layout(location = 1) uniform int wrapEdge;\n",                                                                                        \
+    "layout(location = 2) uniform int firstSweep; // The first direction of this task\n",                                                  \
+    "\n",                                                                                                                                  \
+    "// A point of a hull is named by the visit that added it. Below zero it is one of the four points under every hull, and from\n",      \
+    "// BORDER on it belongs to the track along the border.\n",                                                                            \
+    "const int BORDER = 8388608;\n",                                                                                                       \
+    "Sweep sweep;\n",                                                                                                                      \
+    "\n",                                                                                                                                  \
+    "// Where the point of a track and a visit is. The track along the border has the column after the last track, and its points\n",      \
+    "// are in a place of their own, where they stay while the other tracks of its direction are walked.\n",                               \
+    "ivec2 nodeAt(int visit, int column) {\n",                                                                                             \
+    "    int index = column < sweep.slots ? sweep.nodeBase + visit * sweep.slots + column : sweep.borderBase + visit;\n",                  \
+    "    return ivec2(index & nodeLayout.x, index >> nodeLayout.y);\n",                                                                    \
+    "}\n",                                                                                                                                 \
+    "\n",                                                                                                                                  \
+    "float timeOf(int point) {\n",                                                                                                         \
+    "    int visit = point & (BORDER - 1);\n",                                                                                             \
+    "    if (point < 0) return sweep.firstTime;\n",                                                                                        \
+    "    return visit >= sweep.before ? float(visit - sweep.before) : visits[sweep.visitBase + visit].t;\n",                               \
+    "}\n"
+// clang-format on
+
+// clang-format off
+static const char *const sisb__hull_shader[] = {
+    "#version 430 core\n",
+    "// The first half of sisb_search_sweep. One invocation walks one track of one direction over the rows and keeps its hull, like\n",
+    "// sisb__hulls_advance. A point never changes once it is in a hull, so a hull is a chain here: \"nodes\" has for every track and\n",
+    "// visit the height and the name of the point under the one that was added there. That is its tangent point, which is also what\n",
+    "// the pixels need afterward.\n",
+    "layout(local_size_x = 64) in;\n",
+    "layout(binding = 0) uniform sampler2D heights;\n",
+    "layout(binding = 1, rg32f) uniform image2D nodes;\n",
+    SISB__GPU_SWEEP_LINES,
+    "layout(location = 3) uniform ivec2 visitRange; // The visits of this task\n",
+    "layout(location = 4) uniform ivec2 tracks;     // The first track of this task, and 1 for only the track along the border\n",
+    "\n",
+    "const float HEIGHT_LIMIT = 1.0e12;\n",
+    "const float LOWEST[4] = float[4](-1.0e24, -2.0e24, -4.0e24, -8.0e24);\n",
+    "struct Point { float h, t; int name; };\n",
+    "int slot;\n",
+    "\n",
+    "float heightAt(int side, int row) {\n",
+    "    return texelFetch(heights, sweep.turned != 0 ? ivec2(row, side) : ivec2(side, row), 0).r * sweep.flip;\n",
+    "}\n",
+    "\n",
+    "// Also turns NaN into a number\n",
+    "float limited(float height) {\n",
+    "    height = height < HEIGHT_LIMIT ? height : HEIGHT_LIMIT;\n",
+    "    return height > -HEIGHT_LIMIT ? height : -HEIGHT_LIMIT;\n",
+    "}\n",
+    "\n",
+    "float borderHeight(Visit visit) { return limited(heightAt(sweep.borderPixel, visit.y)); }\n",
+    "\n",
+    "// The height of this track in one row, like sisb__track_row\n",
+    "float trackHeight(Visit visit) {\n",
+    "    if (slot == sweep.slots) return borderHeight(visit);\n",
+    "    int track = slot - visit.shift;\n",
+    "    track += (track < 0 ? sweep.slots : 0) + sweep.firstTrack;\n",
+    "    int left = track - 1, right = track;\n",
+    "    if (wrapEdge != 0) {\n",
+    "        right = right == sweep.slots ? 0 : right;\n",
+    "    } else {\n",
+    "        left = max(left, 0);\n",
+    "        right = min(right, sweep.slots - 2);\n",
+    "    }\n",
+    "    float a = heightAt(left, visit.y), b = heightAt(right, visit.y);\n",
+    "    // The same number as on the CPU, see \"steeper\"\n",
+    "    precise float height = a + (b - a) * visit.part;\n",
+    "    return limited(height);\n",
+    "}\n",
+    "\n",
+    "Point pointOf(vec2 node) { return Point(node.x, timeOf(int(node.y)), int(node.y)); }\n",
+    "\n",
+    "// The point under one in its hull\n",
+    "Point under(Point point) {\n",
+    "    if (point.name < 0) {\n",
+    "        int next = min(-point.name, 3);\n",
+    "        return Point(LOWEST[next], sweep.firstTime, -next - 1);\n",
+    "    }\n",
+    "    int column = point.name >= BORDER ? sweep.slots : slot;\n",
+    "    return pointOf(imageLoad(nodes, nodeAt(point.name & (BORDER - 1), column)).xy);\n",
+    "}\n",
+    "\n",
+    "// Whether the line from the height z at the time t up to the point a is steeper than the one up to the point b. \"precise\"\n",
+    "// makes these the same numbers as on the CPU, because the last bit can decide which points stay in a hull.\n",
+    "bool steeper(Point a, Point b, float z, float t) {\n",
+    "    precise float left = (b.h - z) * (t - a.t);\n",
+    "    precise float right = (a.h - z) * (t - b.t);\n",
+    "    return left < right;\n",
+    "}\n",
+    "\n",
+    "void store(int visit, Point point) { imageStore(nodes, nodeAt(visit, slot), vec4(point.h, float(point.name), 0.0, 0.0)); }\n",
+    "\n",
+    "void main() {\n",
+    "    sweep = sweeps[firstSweep + int(gl_GlobalInvocationID.y)];\n",
+    "    bool border = tracks.y != 0;\n",
+    "    slot = border ? sweep.slots : tracks.x + int(gl_GlobalInvocationID.x);\n",
+    "    if (border ? gl_GlobalInvocationID.x != 0u : slot >= sweep.slots) return;\n",
+    "    int own = border ? BORDER : 0;\n",
+    "    int n = visitRange.x;\n",
+    "    int end = min(visitRange.y, sweep.total);\n",
+    "\n",
+    "    if (n == 0 && wrapEdge != 0) {\n",
+    "        // What the track passed before the first row, like the start of sisb__sweep_pass: backward, and only the points that\n",
+    "        // are higher than everything after them. Each one leads to the next newer one, like in sisb__hull_add_before.\n",
+    "        float highest = -3.0e38;\n",
+    "        Point top = Point(0.0, 0.0, -1);\n",
+    "        int count = 0;\n",
+    "        for (int i = sweep.before - 1; i >= 0; --i) {\n",
+    "            Visit visit = visits[sweep.visitBase + i];\n",
+    "            float z = trackHeight(visit);\n",
+    "            if (!(z > highest)) continue;\n",
+    "            highest = z;\n",
+    "            while (count >= 2) {\n",
+    "                Point below = pointOf(imageLoad(nodes, nodeAt(top.name, slot)).xy);\n",
+    "                precise float left = (top.h - z) * (below.t - visit.t);\n",
+    "                precise float right = (below.h - z) * (top.t - visit.t);\n",
+    "                if (left > right) break;\n",
+    "                top = below;\n",
+    "                --count;\n",
+    "            }\n",
+    "            store(i, top);\n",
+    "            top = Point(z, visit.t, i);\n",
+    "            ++count;\n",
+    "        }\n",
+    "        // Like sisb__hull_turn: now each one leads to the one before it\n",
+    "        Point older = Point(LOWEST[0], sweep.firstTime, -1);\n",
+    "        for (int i = 0; i < count; ++i) {\n",
+    "            Point newer = pointOf(imageLoad(nodes, nodeAt(top.name, slot)).xy);\n",
+    "            store(top.name, older);\n",
+    "            older = top;\n",
+    "            top = newer;\n",
+    "        }\n",
+    "        n = sweep.before;\n",
+    "    }\n",
+    "\n",
+    "    // The newest point of the hull, the one under it and the one under that\n",
+    "    Point newest, tangent, third;\n",
+    "    if (n == 0) {\n",
+    "        newest = Point(LOWEST[0], sweep.firstTime, -1);\n",
+    "    } else {\n",
+    "        Visit visit = visits[sweep.visitBase + n - 1];\n",
+    "        newest = Point(trackHeight(visit), visit.t, own + n - 1);\n",
+    "    }\n",
+    "    tangent = under(newest);\n",
+    "    third = under(tangent);\n",
+    "\n",
+    "    for (; n < end; ++n) {\n",
+    "        Visit visit = visits[sweep.visitBase + n];\n",
+    "        if (visit.enter != 0 && !border) {\n",
+    "            int track = slot - visit.shift;\n",
+    "            track += track < 0 ? sweep.slots : 0;\n",
+    "            if (visit.enter > 0 ? track < visit.enter : track >= sweep.slots + visit.enter) {\n",
+    "                // This track comes in from the side, where every row repeats its border pixel. It takes over the hull of the\n",
+    "                // track that runs along the border.\n",
+    "                newest = Point(borderHeight(visits[sweep.visitBase + n - 1]), newest.t, BORDER + n - 1);\n",
+    "                tangent = under(newest);\n",
+    "                third = under(tangent);\n",
+    "            }\n",
+    "        }\n",
+    "\n",
+    "        float z = trackHeight(visit);\n",
+    "        float t = visit.t;\n",
+    "        if (steeper(newest, tangent, z, t)) {\n",
+    "            // The newest point is the tangent point, so the hull grows\n",
+    "            third = tangent;\n",
+    "            tangent = newest;\n",
+    "        } else if (!steeper(tangent, third, z, t)) {\n",
+    "            // Like sisb__hull_refill\n",
+    "            tangent = third;\n",
+    "            for (int i = 0; i <= sweep.total; ++i) {\n",
+    "                third = under(tangent);\n",
+    "                if (steeper(tangent, third, z, t)) break;\n",
+    "                tangent = third;\n",
+    "            }\n",
+    "        }\n",
+    "        store(n, tangent);\n",
+    "        newest = Point(z, t, own + n);\n",
+    "    }\n",
+    "}\n",
+};
+// clang-format on
+
+// clang-format off
+static const char *const sisb__light_shader[] = {
+    "#version 430 core\n",
+    "// The second half of sisb_search_sweep: adds the light above the horizon of each pixel to \"sums\" for some directions, from what\n",
+    "// the tracks next to the pixel found. Like sisb__sweep_rise_row, sisb__sweep_light_row and sisb__sweep_ambient_row.\n",
+    "layout(local_size_x = 8, local_size_y = 8) in;\n",
+    "layout(binding = 0) uniform sampler2D heights;\n",
+    "layout(binding = 0, rgba32f) uniform image2D sums;\n",
+    "layout(binding = 1, rg32f) readonly uniform image2D nodes;\n",
+    SISB__GPU_SWEEP_LINES,
+    "layout(location = 3) uniform ivec2 firstPixel;\n",
+    "layout(location = 4) uniform ivec2 endPixel;\n",
+    "layout(location = 5) uniform ivec2 sweepCount; // How many directions, and 1 to add to the sums that are there\n",
+    "layout(location = 6) uniform ivec2 adds;       // 1 for light in red, green and blue, and 1 for ambient light in alpha\n",
+    "\n",
+    SISB__GPU_SKY_LINES,
+    "\n",
+    "float heightAt(ivec2 pixel) {\n",
+    "    ivec2 size = textureSize(heights, 0);\n",
+    "    pixel = wrapEdge != 0 ? (pixel + size) % size : clamp(pixel, ivec2(0), size - 1);\n",
+    "    return texelFetch(heights, pixel, 0).r;\n",
+    "}\n",
+    "\n",
+    "// What a track found in one row: the height of its tangent point and its name\n",
+    "vec2 found(int n, Visit visit, int track) {\n",
+    "    int column = visit.shift + track - sweep.firstTrack;\n",
+    "    return imageLoad(nodes, nodeAt(n, column >= sweep.slots ? column - sweep.slots : column)).xy;\n",
+    "}\n",
+    "\n",
+    "void main() {\n",
+    "    ivec2 pixel = firstPixel + ivec2(gl_GlobalInvocationID.xy);\n",
+    "    if (any(greaterThanEqual(pixel, endPixel))) return;\n",
+    "    ivec2 size = textureSize(heights, 0);\n",
+    "    sweep = sweeps[firstSweep];\n",
+    "    float relief = sweep.relief;\n",
+    "\n",
+    "    // The pixels left, right, above and below. \"steps\" is how far up it is to each.\n",
+    "    float z = heightAt(pixel) * sweep.flip;\n",
+    "    vec4 around = vec4(heightAt(pixel - ivec2(1, 0)), heightAt(pixel + ivec2(1, 0)),\n",
+    "                       heightAt(pixel - ivec2(0, 1)), heightAt(pixel + ivec2(0, 1))) * sweep.flip;\n",
+    "    vec2 slope = vec2(clampSlope((around.y - around.x) * 0.5 * relief), clampSlope((around.w - around.z) * 0.5 * relief));\n",
+    "    vec4 steps = (around - z) * relief;\n",
+    "\n",
+    "    // Every direction is added on its own, so that the sums do not depend on how many directions go together\n",
+    "    vec4 light = sweepCount.y != 0 ? imageLoad(sums, pixel) : vec4(0.0);\n",
+    "    for (int i = 0; i < sweepCount.x; ++i) {\n",
+    "        sweep = sweeps[firstSweep + i];\n",
+    "        bool turned = sweep.turned != 0;\n",
+    "        int side = turned ? pixel.y : pixel.x;\n",
+    "        int row = turned ? pixel.x : pixel.y;\n",
+    "        int sideCount = turned ? size.y : size.x;\n",
+    "        int rowCount = turned ? size.x : size.y;\n",
+    "        int n = sweep.before + (sweep.look > 0 ? rowCount - 1 - row : row);\n",
+    "        Visit visit = visits[sweep.visitBase + n];\n",
+    "\n",
+    "        // The tracks left and right of the pixel. With sisb_edge_wrap the first one is also the last.\n",
+    "        vec2 a = found(n, visit, wrapEdge != 0 && side == 0 ? sideCount : side);\n",
+    "        vec2 b = found(n, visit, side + 1);\n",
+    "        float da = visit.t - timeOf(int(a.y));\n",
+    "        float db = visit.t - timeOf(int(b.y));\n",
+    "        float rise = (a.x - z) * db * (visit.part * sweep.scale) + (b.x - z) * da * ((1.0 - visit.part) * sweep.scale);\n",
+    "        float run = da * db;\n",
+    "\n",
+    "        // The horizon is at least as steep as the surface at the pixel, and as the steps to its neighbors toward the light:\n",
+    "        // the one in the row, and the one in the row that the tracks came from\n",
+    "        float surface = clampSlope(sweep.dirSide * (turned ? slope.y : slope.x) + sweep.dirMain * (turned ? slope.x : slope.y));\n",
+    "        float sideStep = steps[(turned ? 2 : 0) + (sweep.dirSide > 0.0 ? 1 : 0)];\n",
+    "        float mainStep = steps[(turned ? 0 : 2) + (sweep.look > 0 ? 1 : 0)];\n",
+    "        float nearest = abs(sweep.dirSide) * sideStep + abs(sweep.dirMain) * mainStep;\n",
+    "        rise = rise > 0.0 ? rise : 0.0; // Also turns NaN into 0\n",
+    "        rise = max(surface * run, rise);\n",
+    "        rise = max(nearest * run, rise);\n",
+    "        rise = min(rise, MAX_SLOPE * run);\n",
+    "\n",
+    "        if (adds.x != 0) {\n",
+    "            float toUnit = 1.0 / sqrt(run * run + rise * rise);\n",
+    "            float c = run * toUnit;\n",
+    "            float s = rise * toUnit;\n",
+    "            float rest = 1.0 - s;\n",
+    "            float p = c * c * c;\n",
+    "            float q = rest * (1.0 + s + s * s);\n",
+    "            float r = rest * rest * (2.0 + s);\n",
+    "            vec3 above = sweep.across.xyz * (p - surface * r) + sweep.up * (q - surface * p);\n",
+    "            vec3 below = sweep.level.xyz - surface * sweep.perSurface.xyz;\n",
+    "            light.rgb += mix(below, above, greaterThan(vec3(rise), sweep.lowest.xyz * run));\n",
+    "        }\n",
+    "        if (adds.y != 0) light.a += skyAmbient(surface, rise / run);\n",
+    "    }\n",
+    "    imageStore(sums, pixel, light);\n",
     "}\n",
 };
 // clang-format on
@@ -609,7 +966,7 @@ typedef struct
     int32_t activeTexture;
     int32_t textures[2];
     int32_t samplers[2];
-    int32_t image[6]; // The name, level, layered, layer, access and format
+    int32_t images[2][6]; // The name, level, layered, layer, access and format
     int32_t packBuffer;
     int32_t unpackBuffer;
     int32_t pack[6];
@@ -636,10 +993,12 @@ sisb__gpu_begin(sisb_gpu *gpu, sisb__gpu_state *state)
         gpu->gl_BindSampler(i, 0);
     }
     gpu->gl_ActiveTexture(SISB__GL_TEXTURE0);
-    for (uint32_t i = 0; i < 5; ++i) {
-        gpu->gl_GetIntegeri_v(SISB__GL_IMAGE_BINDING_NAME + i, 0, &state->image[i]);
+    for (uint32_t unit = 0; unit < 2; ++unit) {
+        for (uint32_t i = 0; i < 5; ++i) {
+            gpu->gl_GetIntegeri_v(SISB__GL_IMAGE_BINDING_NAME + i, unit, &state->images[unit][i]);
+        }
+        gpu->gl_GetIntegeri_v(SISB__GL_IMAGE_BINDING_FORMAT, unit, &state->images[unit][5]);
     }
-    gpu->gl_GetIntegeri_v(SISB__GL_IMAGE_BINDING_FORMAT, 0, &state->image[5]);
 
     gpu->gl_GetIntegerv(SISB__GL_PIXEL_PACK_BUFFER_BINDING, &state->packBuffer);
     gpu->gl_GetIntegerv(SISB__GL_PIXEL_UNPACK_BUFFER_BINDING, &state->unpackBuffer);
@@ -686,13 +1045,11 @@ sisb__gpu_end(sisb_gpu *gpu, const sisb__gpu_state *state)
     gpu->gl_BindBuffer(SISB__GL_PIXEL_PACK_BUFFER, (uint32_t)state->packBuffer);
     gpu->gl_BindBuffer(SISB__GL_PIXEL_UNPACK_BUFFER, (uint32_t)state->unpackBuffer);
 
-    gpu->gl_BindImageTexture(0,
-                             (uint32_t)state->image[0],
-                             state->image[1],
-                             (uint8_t)(state->image[2] != 0),
-                             state->image[3],
-                             (uint32_t)state->image[4],
-                             (uint32_t)state->image[5]);
+    for (uint32_t unit = 0; unit < 2; ++unit) {
+        const int32_t *image = state->images[unit];
+        uint8_t layered = (uint8_t)(image[2] != 0);
+        gpu->gl_BindImageTexture(unit, (uint32_t)image[0], image[1], layered, image[3], (uint32_t)image[4], (uint32_t)image[5]);
+    }
     for (uint32_t i = 0; i < 2; ++i) {
         gpu->gl_ActiveTexture(SISB__GL_TEXTURE0 + i);
         gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, (uint32_t)state->textures[i]);
@@ -893,7 +1250,7 @@ sisb__gpu_blur(sisb_gpu *gpu, uint32_t in, uint32_t out, int32_t w, int32_t h, f
             gpu->gl_Uniform1i(2, vertical);
 
             // A quarter of the size of the other tasks, because every line has to be walked in order
-            int32_t taskLines = sisb__max(SISB__GPU_TASK_SIZE / 4 / (length * 4) / 64, 1) * 64;
+            int32_t taskLines = sisb__max(gpu->taskSize / 4 / (length * 4) / 64, 1) * 64;
             for (int32_t line = 0; line < lines; line += taskLines) {
                 int32_t count = sisb__min(taskLines, lines - line);
                 gpu->gl_Uniform1i(0, line);
@@ -955,10 +1312,16 @@ sisb__gpu_fill_tables(sisb__gpu_offset *offsets,
     }
 }
 
-// Works out the same things as the start of sisb_ssbump_rows_buffer, and copies them to the GPU. "lookups" is set to how many
-// heights the shader reads for each pixel.
+// Works out the same things as the start of sisb_ssbump_rows_buffer, and copies them to the GPU. "shadow" and "ambient" are
+// from sisb__plan_searches. "lookups" is set to how many heights the shader reads for each pixel.
 static int
-sisb__gpu_upload_settings(sisb_gpu *gpu, int32_t w, int32_t h, const sisb_options *options, double *lookups)
+sisb__gpu_upload_settings(sisb_gpu *gpu,
+                          int32_t w,
+                          int32_t h,
+                          const sisb_options *options,
+                          const sisb__search *shadow,
+                          const sisb__search *ambient,
+                          double *lookups)
 {
     int32_t maxDistance = sisb__min(options->maxDistance, SISB__MAX_DISTANCE);
     int32_t maxSamples = sisb__min(options->samples, maxDistance);
@@ -986,11 +1349,13 @@ sisb__gpu_upload_settings(sisb_gpu *gpu, int32_t w, int32_t h, const sisb_option
     settings.addLight = settings.shadow > 0.0f;
     settings.addAmbient = (settings.occlusionInAlpha || settings.occlusionInColors) && !settings.useMap;
     settings.fadedAmbient = options->occlusionRadius > 0;
-    settings.sharedSearch = !settings.fadedAmbient && ambientDirections == options->directions && ambientSamples == maxSamples;
+    settings.sharedSearch = shadow->addAmbient;
+    settings.sweepLight = shadow->sweep && shadow->addLight;
+    settings.sweepAmbient = (shadow->sweep && shadow->addAmbient) || (ambient->sweep && ambient->addAmbient);
 
-    // The shader skips a search with no directions
-    int firstSearch = settings.addLight || (settings.addAmbient && settings.sharedSearch);
-    int secondSearch = settings.addAmbient && !settings.sharedSearch;
+    // The shader skips a search with no directions, and a sweep has no distances
+    int firstSearch = shadow->addLight || shadow->addAmbient;
+    int secondSearch = ambient->addAmbient;
     settings.directionCount = firstSearch ? options->directions : 0;
     settings.ambientDirectionCount = secondSearch ? ambientDirections : 0;
 
@@ -999,8 +1364,10 @@ sisb__gpu_upload_settings(sisb_gpu *gpu, int32_t w, int32_t h, const sisb_option
         return sisb__gpu_fail(gpu, "Out of memory");
     }
     float *ambientDistances = distances + maxSamples;
-    settings.distanceCount = firstSearch ? sisb__sample_distances(distances, maxSamples, maxDistance) : 0;
-    settings.ambientDistanceCount = secondSearch ? sisb__sample_distances(ambientDistances, ambientSamples, ambientDistance) : 0;
+    settings.distanceCount = firstSearch && !shadow->sweep ? sisb__sample_distances(distances, maxSamples, maxDistance) : 0;
+    if (secondSearch && !ambient->sweep) {
+        settings.ambientDistanceCount = sisb__sample_distances(ambientDistances, ambientSamples, ambientDistance);
+    }
 
     double firstLookups = (double)settings.directionCount * settings.distanceCount;
     *lookups = firstLookups + (double)settings.ambientDirectionCount * settings.ambientDistanceCount;
@@ -1065,6 +1432,276 @@ sisb__gpu_upload_settings(sisb_gpu *gpu, int32_t w, int32_t h, const sisb_option
     return sisb__gpu_check(gpu);
 }
 
+// NOTE: a sweep keeps a point for every track in every row that it visits, 8 bytes each, until the pixels have their light.
+// Directions that go over the image together need those at once, and finish sooner, because a GPU is slow at one long walk and
+// fast at many of them side by side. As many go together as fit in this many points, and at least one. That is about 290 MB,
+// which holds 8 directions of a 2048x2048 image and 2 of a 4096x4096 image. It is not a power of two, because a direction of
+// an image with such a size needs a little more than one.
+#define SISB__GPU_SWEEP_POINTS 36000000
+
+// Works out one direction of a sweep for the shaders, and its visits if "visits" is not NULL. That is what sisb__sweep_pass
+// knows before it starts and at each row. "relief" is not negative. Returns how many visits there are.
+static int32_t
+sisb__gpu_plan_sweep(sisb__gpu_sweep *out,
+                     sisb__gpu_visit *visits,
+                     const sisb__sweep *sweep,
+                     int32_t w,
+                     int32_t h,
+                     float relief,
+                     sisb_edge_mode edge)
+{
+    int wrap = edge == sisb_edge_wrap;
+    int32_t sideCount = sweep->turned ? h : w;
+    int32_t rowCount = sweep->turned ? w : h;
+    int32_t slots = wrap ? sideCount : sideCount + 1;
+    int32_t rowStep = -sweep->look;
+    int32_t firstRow = rowStep < 0 ? rowCount - 1 : 0;
+
+    sisb__visit rowsBefore[SISB__DENSE_ROWS + 128];
+    rowsBefore[0].t = 0.0f;
+    int32_t before = wrap ? sisb__wrap_rows(rowCount, relief) : sisb__rows_before(rowsBefore, firstRow, rowStep, relief);
+
+    memset(out, 0, sizeof(*out));
+    out->turned = sweep->turned;
+    out->look = sweep->look;
+    out->slots = slots;
+    out->firstTrack = wrap ? 1 : 0;
+    out->before = before;
+    out->total = before + rowCount;
+    out->borderPixel = sweep->step * (double)rowStep >= 0.0 ? 0 : sideCount - 1;
+    out->firstTime = wrap ? (float)(-before - 2) : rowsBefore[0].t - 1.0f;
+    out->scale = sweep->scale;
+    out->relief = relief;
+    out->dirSide = sweep->dirSide;
+    out->dirMain = sweep->dirMain;
+    out->up = sweep->light.up;
+    for (int32_t c = 0; c < 3; ++c) {
+        out->across[c] = sweep->light.across[c];
+        out->lowest[c] = sweep->light.lowest[c];
+        out->level[c] = sweep->light.fixed[c];
+        out->perSurface[c] = sweep->light.perSurface[c];
+    }
+
+    int32_t lastOffset = 0;
+    for (int32_t n = 0; visits && n < out->total; ++n) {
+        sisb__visit visit;
+        if (n >= before) {
+            visit.row = firstRow + rowStep * (n - before);
+            visit.t = (float)(n - before);
+        } else if (wrap) {
+            visit.row = firstRow - rowStep * (before - n);
+            visit.t = (float)(n - before);
+        } else {
+            visit = rowsBefore[n];
+        }
+        double position = sweep->step * (double)visit.row;
+        double whole = floor(position);
+        int32_t offset = (int32_t)whole;
+        int32_t moved = n > 0 ? offset - lastOffset : 0;
+        visits[n].y = sisb__edge_index(visit.row, rowCount, edge);
+        visits[n].shift = (int32_t)(((-(int64_t)offset) % slots + slots) % slots);
+        visits[n].enter = wrap ? 0 : sisb__min(sisb__max(moved, -slots), slots);
+        visits[n].t = visit.t;
+        visits[n].part = (float)(position - whole);
+        visits[n].unused[0] = visits[n].unused[1] = visits[n].unused[2] = 0.0f;
+        lastOffset = offset;
+    }
+    return out->total;
+}
+
+// Does the same as sisb__sweep_image with the heights in a texture: adds the light above the horizon for "directions"
+// directions to the kept sums. "addLight" is for red, green and blue and "addAmbient" for ambient light in alpha. "keep" adds
+// to the sums that are there, and otherwise they start at zero.
+static int
+sisb__gpu_sweep_image(sisb_gpu *gpu,
+                      uint32_t heights,
+                      int32_t w,
+                      int32_t h,
+                      float relief,
+                      sisb_edge_mode edge,
+                      int32_t directions,
+                      int addLight,
+                      int addAmbient,
+                      int keep)
+{
+    int wrap = edge == sisb_edge_wrap;
+    // The hulls look for what is highest. With a negative relief that is the lowest height, so the shaders turn the heights
+    // over and the relief with them, which is the same surface.
+    float flip = relief < 0.0f ? -1.0f : 1.0f;
+    relief *= flip;
+
+    sisb__sweep *sweeps = NULL;
+    if ((size_t)directions <= (size_t)-1 / sizeof(sisb__sweep)) {
+        sweeps = (sisb__sweep *)SISB_MALLOC((size_t)directions * sizeof(sisb__sweep));
+    }
+    if (!sweeps) {
+        return sisb__gpu_fail(gpu, "Out of memory");
+    }
+    sisb__plan_sweeps(sweeps, directions, relief);
+
+    // Directions that run over the turned image have other numbers of tracks and visits. Room is made for the larger ones.
+    int32_t mostVisits = 0;
+    double mostPoints = 0.0;
+    for (int32_t d = 0; d < directions; ++d) {
+        sisb__gpu_sweep plan;
+        int32_t visits = sisb__gpu_plan_sweep(&plan, NULL, &sweeps[d], w, h, relief, edge);
+        mostVisits = sisb__max(mostVisits, visits);
+        mostPoints = sisb__max(mostPoints, (double)visits * plan.slots);
+    }
+
+    // The points of every track go into one texture, row after row. Its width is a power of two, so that the shaders find a
+    // point with a mask and a shift. With sisb_edge_clamp the points of the track along the border of every direction come
+    // first. "group" is how many directions have their tables in the buffers at once, which is normally all of them.
+    int32_t widthShift = 0;
+    while ((2 << widthShift) <= gpu->maxTextureSize) {
+        ++widthShift;
+    }
+    double room = sisb__min((double)(1 << widthShift) * gpu->maxTextureSize, 1073741824.0);
+    double tableRoom = sisb__min((double)gpu->maxTableSize, 1073741824.0) / ((double)mostVisits * sizeof(sisb__gpu_visit));
+    int32_t group = (int32_t)sisb__min((double)directions, floor(tableRoom));
+    double borderPoints = wrap ? 0.0 : (double)group * mostVisits;
+    if (group < 1 || borderPoints + mostPoints > room || mostVisits >= (1 << 23)) {
+        SISB_FREE(sweeps);
+        return sisb__gpu_fail(gpu, "The image is too large for sisb_search_sweep on this GPU");
+    }
+    double together = sisb__max(floor((double)gpu->sweepPoints / mostPoints), 1.0);
+    int32_t batch = (int32_t)sisb__min(sisb__min(together, (double)group), floor((room - borderPoints) / mostPoints));
+    int32_t batches = (group + batch - 1) / batch;
+    batch = (group + batches - 1) / batches; // The same number of times over the image, with less memory
+    double points = borderPoints + (double)batch * mostPoints;
+
+    // The texture of the last bake is kept if the points fit in it and fill at least half of it. A new one gets some room to
+    // spare. Otherwise an option that changes the number of points a little, like "scale", would make a texture for every bake.
+    int32_t width = gpu->sizes[sisb__gpu_nodes][0];
+    int32_t rows = gpu->sizes[sisb__gpu_nodes][1];
+    double kept = gpu->textures[sisb__gpu_nodes] ? (double)width * rows : 0.0;
+    if (points > kept || points < kept * 0.5) {
+        double wanted = sisb__min(points * 1.125, room);
+        while (widthShift > 0 && (double)(1 << (widthShift - 1)) * (1 << (widthShift - 1)) >= wanted) {
+            --widthShift;
+        }
+        width = 1 << widthShift;
+        rows = (int32_t)ceil(wanted / width);
+    }
+    for (widthShift = 0; (1 << widthShift) < width;) {
+        ++widthShift;
+    }
+
+    sisb__gpu_sweep *plans = (sisb__gpu_sweep *)SISB_MALLOC((size_t)group * sizeof(sisb__gpu_sweep));
+    sisb__gpu_visit *visits = (sisb__gpu_visit *)SISB_MALLOC((size_t)group * mostVisits * sizeof(sisb__gpu_visit));
+    int result = plans && visits;
+    if (!result) {
+        sisb__gpu_fail(gpu, "Out of memory");
+    }
+    result = result && sisb__gpu_resize(gpu, sisb__gpu_sums, SISB__GL_RGBA32F, w, h) &&
+             sisb__gpu_resize(gpu, sisb__gpu_nodes, SISB__GL_RG32F, width, rows);
+    if (result) {
+        gpu->gl_BindTexture(SISB__GL_TEXTURE_2D, heights);
+        gpu->gl_BindImageTexture(0, gpu->textures[sisb__gpu_sums], 0, 0, 0, SISB__GL_READ_WRITE, SISB__GL_RGBA32F);
+        gpu->gl_BindImageTexture(1, gpu->textures[sisb__gpu_nodes], 0, 0, 0, SISB__GL_READ_WRITE, SISB__GL_RG32F);
+    }
+
+    // A task of the hulls is a sixteenth of the size of other tasks, because a step of a hull reads and writes several times
+    // and every track has to be walked in order
+    double taskSteps = (double)(gpu->taskSize / 16);
+    for (int32_t groupFirst = 0; groupFirst < directions && result; groupFirst += group) {
+        int32_t groupCount = sisb__min(group, directions - groupFirst);
+        int32_t slots = 0, before = 0, total = 0;
+        for (int32_t s = 0; s < groupCount; ++s) {
+            sisb__gpu_sweep *plan = &plans[s];
+            sisb__gpu_plan_sweep(plan, visits + (size_t)s * mostVisits, &sweeps[groupFirst + s], w, h, relief, edge);
+            plan->visitBase = s * mostVisits;
+            plan->borderBase = s * mostVisits;
+            plan->nodeBase = (int32_t)(borderPoints + (double)(s % batch) * mostPoints);
+            plan->flip = flip;
+            slots = sisb__max(slots, plan->slots);
+            before = sisb__max(before, plan->before);
+            total = sisb__max(total, plan->total);
+        }
+        ptrdiff_t plansSize = (ptrdiff_t)((size_t)groupCount * sizeof(sisb__gpu_sweep));
+        ptrdiff_t visitsSize = (ptrdiff_t)((size_t)groupCount * mostVisits * sizeof(sisb__gpu_visit));
+        gpu->gl_BindBufferBase(SISB__GL_SHADER_STORAGE_BUFFER, 0, gpu->buffers[4]);
+        gpu->gl_BufferData(SISB__GL_SHADER_STORAGE_BUFFER, plansSize, plans, SISB__GL_STREAM_DRAW);
+        gpu->gl_BindBufferBase(SISB__GL_SHADER_STORAGE_BUFFER, 1, gpu->buffers[5]);
+        gpu->gl_BufferData(SISB__GL_SHADER_STORAGE_BUFFER, visitsSize, visits, SISB__GL_STREAM_DRAW);
+
+        if (!wrap) {
+            // The track along the border of every direction goes first, because the other tracks read what it left. A GPU is
+            // slow at one long walk, and this way it waits for it once and not once for every few directions.
+            int32_t taskVisits = (int32_t)sisb__min(sisb__max(taskSteps / groupCount, 256.0), (double)total);
+            gpu->gl_UseProgram(gpu->hullProgram);
+            gpu->gl_Uniform2i(0, width - 1, widthShift);
+            gpu->gl_Uniform1i(1, wrap);
+            gpu->gl_Uniform1i(2, 0);
+            gpu->gl_Uniform2i(4, 0, 1);
+            for (int32_t n = 0; n < total; n += taskVisits) {
+                gpu->gl_Uniform2i(3, n, sisb__min(n + taskVisits, total));
+                gpu->gl_DispatchCompute(1, (uint32_t)groupCount, 1);
+                gpu->gl_MemoryBarrier(SISB__GL_ALL_BARRIER_BITS);
+                gpu->gl_Flush(); // Ends the task
+            }
+        }
+
+        // As many directions as there is room for go over the image together
+        for (int32_t first = 0; first < groupCount && result; first += batch) {
+            int32_t count = sisb__min(batch, groupCount - first);
+
+            // The hulls. With sisb_edge_wrap the first task is everything before the first row, which the shader does at once.
+            gpu->gl_UseProgram(gpu->hullProgram);
+            gpu->gl_Uniform2i(0, width - 1, widthShift);
+            gpu->gl_Uniform1i(1, wrap);
+            gpu->gl_Uniform1i(2, first);
+            int32_t taskVisits = (int32_t)sisb__min(sisb__max(taskSteps / ((double)count * slots), 256.0), (double)total);
+            for (int32_t n = 0; n < total;) {
+                int32_t end = wrap && n == 0 ? before : sisb__min(n + taskVisits, total);
+                int32_t taskSlots = (int32_t)sisb__min(sisb__max(taskSteps / ((double)count * (end - n)) / 64.0, 1.0), 1.0e6) * 64;
+                gpu->gl_Uniform2i(3, n, end);
+                for (int32_t slot = 0; slot < slots; slot += taskSlots) {
+                    gpu->gl_Uniform2i(4, slot, 0);
+                    gpu->gl_DispatchCompute((uint32_t)(sisb__min(taskSlots, slots - slot) + 63) / 64, (uint32_t)count, 1);
+                    gpu->gl_Flush(); // Ends the task
+                }
+                gpu->gl_MemoryBarrier(SISB__GL_ALL_BARRIER_BITS);
+                n = end;
+            }
+
+            // The light of every pixel
+            gpu->gl_UseProgram(gpu->lightProgram);
+            gpu->gl_Uniform2i(0, width - 1, widthShift);
+            gpu->gl_Uniform1i(1, wrap);
+            gpu->gl_Uniform1i(2, first);
+            gpu->gl_Uniform2i(5, count, keep);
+            gpu->gl_Uniform2i(6, addLight, addAmbient);
+            int32_t tile = 1 << 20;
+            while (tile > 8 && (double)sisb__min(tile, w) * sisb__min(tile, h) * (3.0 * count + 6.0) > gpu->taskSize) {
+                tile /= 2;
+            }
+            for (int32_t y = 0; y < h; y += tile) {
+                for (int32_t x = 0; x < w; x += tile) {
+                    int32_t tileW = sisb__min(tile, w - x);
+                    int32_t tileH = sisb__min(tile, h - y);
+                    gpu->gl_Uniform2i(3, x, y);
+                    gpu->gl_Uniform2i(4, x + tileW, y + tileH);
+                    gpu->gl_DispatchCompute((uint32_t)(tileW + 7) / 8, (uint32_t)(tileH + 7) / 8, 1);
+                    gpu->gl_Flush();
+                }
+            }
+            gpu->gl_MemoryBarrier(SISB__GL_ALL_BARRIER_BITS);
+            keep = 1;
+            result = sisb__gpu_check(gpu);
+        }
+    }
+
+    if (plans) {
+        SISB_FREE(plans);
+    }
+    if (visits) {
+        SISB_FREE(visits);
+    }
+    SISB_FREE(sweeps);
+    return result;
+}
+
 // Bakes the heights that are on the GPU into a texture of the same size
 static int
 sisb__gpu_bake(sisb_gpu *gpu, uint32_t texture, const sisb_options *options)
@@ -1072,9 +1709,23 @@ sisb__gpu_bake(sisb_gpu *gpu, uint32_t texture, const sisb_options *options)
     int32_t w = gpu->sizes[sisb__gpu_heights][0];
     int32_t h = gpu->sizes[sisb__gpu_heights][1];
     uint32_t heights;
-    double lookups;
+    double lookups = 0.0;
+    sisb__search shadow, ambient;
+    sisb__plan_searches(options, &shadow, &ambient);
     if (!sisb__gpu_blur(gpu, gpu->textures[sisb__gpu_heights], 0, w, h, options->blurRadius, options->edge, &heights) ||
-        !sisb__gpu_upload_settings(gpu, w, h, options, &lookups)) {
+        !sisb__gpu_upload_settings(gpu, w, h, options, &shadow, &ambient, &lookups)) {
+        return 0;
+    }
+
+    // The searches that sweep add up their light first, like in sisb_ssbump_rows_buffer
+    float relief = options->scale * 8.0f;
+    int sweepsShadow = shadow.sweep && (shadow.addLight || shadow.addAmbient);
+    int sweepsAmbient = ambient.sweep && ambient.addAmbient;
+    if (sweepsShadow &&
+        !sisb__gpu_sweep_image(gpu, heights, w, h, relief, options->edge, shadow.directions, shadow.addLight, shadow.addAmbient, 0)) {
+        return 0;
+    }
+    if (sweepsAmbient && !sisb__gpu_sweep_image(gpu, heights, w, h, relief, options->edge, ambient.directions, 0, 1, sweepsShadow)) {
         return 0;
     }
 
@@ -1095,10 +1746,16 @@ sisb__gpu_bake(sisb_gpu *gpu, uint32_t texture, const sisb_options *options)
     gpu->gl_TexParameteri(SISB__GL_TEXTURE_2D, SISB__GL_TEXTURE_WRAP_S, wrap);
     gpu->gl_TexParameteri(SISB__GL_TEXTURE_2D, SISB__GL_TEXTURE_WRAP_T, wrap);
     gpu->gl_BindImageTexture(0, texture, 0, 0, 0, SISB__GL_WRITE_ONLY, SISB__GL_RGBA8);
+    if (sweepsShadow || sweepsAmbient) {
+        // A sweep had its own tables where the first two of the bake shader go
+        gpu->gl_BindImageTexture(1, gpu->textures[sisb__gpu_sums], 0, 0, 0, SISB__GL_READ_ONLY, SISB__GL_RGBA32F);
+        gpu->gl_BindBufferBase(SISB__GL_SHADER_STORAGE_BUFFER, 0, gpu->buffers[1]);
+        gpu->gl_BindBufferBase(SISB__GL_SHADER_STORAGE_BUFFER, 1, gpu->buffers[2]);
+    }
     gpu->gl_UseProgram(gpu->bakeProgram);
 
     int32_t tile = 1 << 20;
-    while (tile > 8 && (double)sisb__min(tile, w) * sisb__min(tile, h) * (lookups + 1.0) > SISB__GPU_TASK_SIZE) {
+    while (tile > 8 && (double)sisb__min(tile, w) * sisb__min(tile, h) * (lookups + 1.0) > gpu->taskSize) {
         tile /= 2;
     }
     for (int32_t y = 0; y < h; y += tile) {
@@ -1288,11 +1945,13 @@ sisb_gpu_destroy(sisb_gpu *gpu)
         return;
     }
     gpu->gl_DeleteTextures(sisb__gpu_texture_count, gpu->textures);
-    gpu->gl_DeleteBuffers(4, gpu->buffers);
+    gpu->gl_DeleteBuffers(6, gpu->buffers);
     gpu->gl_DeleteSamplers(1, &gpu->sampler);
     gpu->gl_DeleteProgram(gpu->convertProgram);
     gpu->gl_DeleteProgram(gpu->copyProgram);
     gpu->gl_DeleteProgram(gpu->blurProgram);
+    gpu->gl_DeleteProgram(gpu->hullProgram);
+    gpu->gl_DeleteProgram(gpu->lightProgram);
     gpu->gl_DeleteProgram(gpu->bakeProgram);
     SISB_FREE(gpu);
 }
@@ -1342,7 +2001,9 @@ sisb_gpu_create(sisb_gpu_loader loader, const char **error)
     sisb__gpu_clear_errors(gpu);
     gpu->gl_GetIntegerv(SISB__GL_MAX_TEXTURE_SIZE, &gpu->maxTextureSize);
     gpu->gl_GetInteger64v(SISB__GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &gpu->maxTableSize);
-    gpu->gl_GenBuffers(4, gpu->buffers);
+    gpu->taskSize = SISB__GPU_TASK_SIZE;
+    gpu->sweepPoints = SISB__GPU_SWEEP_POINTS;
+    gpu->gl_GenBuffers(6, gpu->buffers);
     gpu->gl_GenSamplers(1, &gpu->sampler);
     gpu->gl_SamplerParameteri(gpu->sampler, SISB__GL_TEXTURE_MIN_FILTER, SISB__GL_NEAREST);
     gpu->gl_SamplerParameteri(gpu->sampler, SISB__GL_TEXTURE_MAG_FILTER, SISB__GL_NEAREST);
@@ -1350,7 +2011,9 @@ sisb_gpu_create(sisb_gpu_loader loader, const char **error)
     gpu->convertProgram = SISB__GPU_COMPILE(sisb__convert_shader);
     gpu->copyProgram = gpu->convertProgram ? SISB__GPU_COMPILE(sisb__copy_shader) : 0;
     gpu->blurProgram = gpu->copyProgram ? SISB__GPU_COMPILE(sisb__blur_shader) : 0;
-    gpu->bakeProgram = gpu->blurProgram ? SISB__GPU_COMPILE(sisb__bake_shader) : 0;
+    gpu->hullProgram = gpu->blurProgram ? SISB__GPU_COMPILE(sisb__hull_shader) : 0;
+    gpu->lightProgram = gpu->hullProgram ? SISB__GPU_COMPILE(sisb__light_shader) : 0;
+    gpu->bakeProgram = gpu->lightProgram ? SISB__GPU_COMPILE(sisb__bake_shader) : 0;
 #undef SISB__GPU_COMPILE
     if (!gpu->bakeProgram || !sisb__gpu_check(gpu)) {
         memcpy(reason, gpu->error, sizeof(reason));

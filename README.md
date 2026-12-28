@@ -174,7 +174,7 @@ This was compared with the version of the tool from Portal 2. Some differences r
 
 ### Baking on the GPU
 
-`si_ssbump_gpu.h` bakes with OpenGL 4.3 compute shaders. It takes the same options, but it does not have the [new search](#quality-and-speed) of version 2.0 yet and always searches with samples. Its results are normally within 1 or 2 out of 255 of the CPU version with `options.search = sisb_search_samples`. You only need it if you want it: `si_ssbump.h` has no OpenGL in it.
+`si_ssbump_gpu.h` bakes with OpenGL 4.3 compute shaders. It takes the same options, with both ways to [search for shadows](#quality-and-speed), and its results are normally within 1 or 2 out of 255 of the CPU version. You only need it if you want it: `si_ssbump.h` has no OpenGL in it.
 
 Copy **BOTH** headers into your project, and include this one:
 
@@ -211,13 +211,13 @@ Compile with optimizations. SSE2 is used by default on x86, and AVX2 (`-mavx2`, 
 
 | Options | CPU, SSE2 | CPU, AVX2 | GPU |
 | --- | --- | --- | --- |
-| Defaults | 0.47 s | 0.33 s | 5 ms |
-| `occlusionInAlpha` | 0.72 s | 0.47 s | 5 ms |
-| and `occlusionRadius` 32 | 2.79 s | 1.55 s | 11 ms |
-| and 8 occlusion directions and samples | 1.12 s | 0.68 s | 6 ms |
-| Defaults with `sisb_search_samples` | 0.87 s | 0.49 s | 5 ms |
+| Defaults | 0.47 s | 0.33 s | 9 ms |
+| `occlusionInAlpha` | 0.72 s | 0.47 s | 9 ms |
+| and `occlusionRadius` 32 | 2.79 s | 1.55 s | 14 ms |
+| and 8 occlusion directions and samples | 1.12 s | 0.68 s | 10 ms |
+| Defaults with `sisb_search_samples` | 0.87 s | 0.49 s | 4 ms |
 
-The CPU is one core of a Ryzen 5 5600X, and the GPU is a Radeon RX 6800 XT that bakes into a texture. Getting the result back into memory adds about 4 ms. The GPU always searches with samples. On the CPU, the default search takes a third to a half longer for a height map with grain on every pixel.
+The CPU is one core of a Ryzen 5 5600X, and the GPU is a Radeon RX 6800 XT that bakes into a texture. Getting the result back into memory adds about 4 ms. On both, the default search takes a third to a half longer for a height map with grain on every pixel. On the GPU it also needs more video memory, and is slower with `sisb_edge_wrap`, as [API.md](API.md#baking-on-the-gpu) explains.
 
 ### License
 

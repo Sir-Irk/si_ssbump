@@ -70,10 +70,11 @@ The shadows in red, green and blue already block some of the same light as ambie
 - **Threads:** `sisb_ssbump_rows_buffer` bakes the same pixels as a whole bake with both searches. With the sweep, every call also has to follow the heights around its rows and makes its own copy of them, so 4 threads are only 2 to 2.5 times as fast as one. With samples, the time splits evenly.
 - **Tiling:** with `sisb_edge_wrap` the result tiles without a seam. If you shift a tiling height map and bake it again, the sweep does not give exactly the shifted pixels. They differ by up to 2 out of 255 on smooth maps, and by more where single pixels stick out. A search with samples gives the same pixels.
 - **Size:** the sweep fails for images with more than 16,777,216 pixels on a side.
+- **Rounding:** where a pixel sees two tops at exactly the same slope, the last digit of a height decides which of them its light is measured from, and the two answers can be several levels apart. So a build that fuses multiplies and adds (`-mfma`, or ARM) differs from one that does not by more than 2 out of 255 at a few pixels, fewer than 1 in 10,000 in our tests. A search with samples differs by 1 at most.
 
 ## Baking on the GPU
 
-These are in `si_ssbump_gpu.h`, which includes `si_ssbump.h` and needs it in the same folder. It does not have the sweep yet and always searches with samples, whatever `search` says. Its results are normally within 1 or 2 out of 255 of the CPU version with `sisb_search_samples`.
+These are in `si_ssbump_gpu.h`, which includes `si_ssbump.h` and needs it in the same folder. It takes the same options and has both searches. Its results are normally within 1 or 2 out of 255 of the CPU version.
 
 ```C
 // "loader" returns the address of an OpenGL function, like glfwGetProcAddress or SDL_GL_GetProcAddress.
@@ -107,6 +108,8 @@ int sisb_gpu_blur_height_map_texture(sisb_gpu *gpu, uint32_t in, uint32_t out, f
 - **Kept heights:** the four functions that bake to memory replace the heights from `sisb_gpu_set_image`, `sisb_gpu_set_heights` and `sisb_gpu_set_heights_texture`.
 - **Height textures:** the red channel of the first level of a 2D texture, in any format that a shader reads as floats, like `GL_R32F`, `GL_R16` or `GL_RGBA8`. `sisb_gpu_set_heights_texture` copies it, so you can change or delete the texture afterwards. The blur writes to `out`, which must be `GL_R32F` and the same size as `in`, and can be the same texture. It leaves the kept heights alone, so you can blur and add up several layers of heights in your own textures and then bake the sum.
 - **Size:** up to the largest texture of the GPU, normally 16384x16384. `sisb_gpu` keeps its textures for the next bake until you destroy it.
+- **The sweep:** what it keeps for one direction has to fit in one texture, so with 16384 as the largest it bakes up to about 16300x16300, or 11500x11500 with `sisb_edge_wrap`. Larger images fail, and still bake with `sisb_search_samples`. On the GPU it keeps 16 bytes for each pixel, and 8 more for each pixel and each direction that it works on at once, or 16 with `sisb_edge_wrap`. It works on as many directions as fit in about 290 MB, and at least on one. For 2048x2048 that is about 380 MB in all, and for 4096x4096 about 580 MB. The more directions go together, the sooner it is done: 8 of a 2048x2048 image fit, and 2 of a 4096x4096 image. With `sisb_edge_wrap` it is half as many, so a 4096x4096 bake takes about twice as long as with `sisb_edge_clamp`.
+- **Same pixels as the CPU:** a sweep comes out the same as long as both versions work with the same numbers. For the [reason above](#searching-for-shadows), a few pixels can differ by more than 2 out of 255 after a blur on the GPU, with heights from an 8 bit texture, and next to a CPU version that the compiler fused multiplies and adds for.
 - **Heights:** NaN and infinity give undefined pixels, and so can slopes in the thousands. The CPU version is not accurate for those either.
 - **Windows:** `wglGetProcAddress` is not enough as a loader, because it leaves out the functions of OpenGL 1.1. Get those from `opengl32.dll` with `GetProcAddress`.
 
