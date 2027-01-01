@@ -7,6 +7,7 @@ A single header library for C and C++ that bakes self-shadowing bump maps (SSBUM
 A flashlight shines across the rocks from the bottom right. Left: lit like a normal map. Right: lit with an SSBUMP and its ambient occlusion, so the rocks cast shadows on the ground.
 
 An SSBUMP does the job of a normal map, but nearby heights also cast soft shadows on each other. The shadows are baked into the texture, so they cost nothing extra to render. The Source engine supports them, and your own shader needs [one line](#lighting-with-an-ssbump).
+Regular normal maps can be generated with the sister library [si_normalmap](https://github.com/Sir-Irk/si_normalmap)
 
 Here is a CLI tool using this library to bake SSBUMP maps [ssbump_cli](https://github.com/Sir-Irk/ssbump_cli). You do not need to write any code to use it, and there is a [Windows download](https://github.com/Sir-Irk/ssbump_cli/releases/latest).
 
